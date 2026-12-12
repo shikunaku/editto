@@ -1,4 +1,4 @@
-import React, { useCallback, useRef } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
 import { CircuitCanvas } from './components/canvas/CircuitCanvas';
 import { AboutModal } from './components/modals/AboutModal';
@@ -21,6 +21,8 @@ import { copyCircuitForWord, downloadCircuitSvg } from './utils/wordExporter';
 
 export const App: React.FC = () => {
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(true);
+  const [isRightPanelOpen, setIsRightPanelOpen] = useState(true);
 
   const {
     project,
@@ -124,25 +126,36 @@ export const App: React.FC = () => {
         onDownloadSvg={handleDownloadSvg}
         onSaveProject={handleSaveProject}
         onOpenProjectFile={(file) => void handleOpenProjectFile(file)}
+        isLeftPanelOpen={isLeftPanelOpen}
+        onToggleLeftPanel={() => setIsLeftPanelOpen((v) => !v)}
+        canToggleLeftPanel={activePageKind === 'circuit'}
+        isRightPanelOpen={isRightPanelOpen}
+        onToggleRightPanel={() => setIsRightPanelOpen((v) => !v)}
       />
 
       {/* Main Workspace (switches cleanly by active page kind) */}
       <div className="flex-1 flex min-h-0 min-w-0 overflow-hidden">
-        {activePageKind === 'circuit' && <ComponentPalette />}
+        {activePageKind === 'circuit' && isLeftPanelOpen && <ComponentPalette />}
 
         {/* Center Column: Active Page Editor + Bottom Page Tabs */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
           {activePageKind === 'circuit' ? (
             <CircuitCanvas svgRef={svgRef} />
           ) : activePageKind === 'truth-table' ? (
-            <TruthTableEditor svgRef={svgRef} />
+            <TruthTableEditor
+              svgRef={svgRef}
+              isRightPanelOpen={isRightPanelOpen}
+            />
           ) : (
-            <TimingChartEditor svgRef={svgRef} />
+            <TimingChartEditor
+              svgRef={svgRef}
+              isRightPanelOpen={isRightPanelOpen}
+            />
           )}
           <PageTabBar />
         </div>
 
-        {activePageKind === 'circuit' && (
+        {activePageKind === 'circuit' && isRightPanelOpen && (
           <PropertyPanel
             onCopySelectionForWord={() =>
               void handleCopyForWord(selectedIds.length > 0 ? selectedIds : undefined)

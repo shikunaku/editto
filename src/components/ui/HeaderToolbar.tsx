@@ -8,6 +8,8 @@ import {
   Hand,
   Info,
   MousePointer2,
+  PanelLeft,
+  PanelRight,
   Redo2,
   Save,
   Settings2,
@@ -21,6 +23,11 @@ interface HeaderToolbarProps {
   onDownloadSvg: () => void;
   onSaveProject: () => void;
   onOpenProjectFile: (file: File) => void;
+  isLeftPanelOpen: boolean;
+  onToggleLeftPanel: () => void;
+  canToggleLeftPanel: boolean;
+  isRightPanelOpen: boolean;
+  onToggleRightPanel: () => void;
 }
 
 export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
@@ -28,6 +35,11 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
   onDownloadSvg,
   onSaveProject,
   onOpenProjectFile,
+  isLeftPanelOpen,
+  onToggleLeftPanel,
+  canToggleLeftPanel,
+  isRightPanelOpen,
+  onToggleRightPanel,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const {
@@ -51,8 +63,27 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
 
   return (
     <header className="h-14 bg-white border-b border-slate-200 px-3 flex items-center justify-between gap-3 shrink-0 shadow-xs z-20">
-      {/* Left: Brand, Project Name, Tools & Edit Actions */}
-      <div className="flex items-center gap-3 min-w-0">
+      {/* Left: Panel Toggle, Brand, Project Name, Tools & Edit Actions */}
+      <div className="flex items-center gap-2.5 min-w-0">
+        {canToggleLeftPanel && (
+          <button
+            type="button"
+            onClick={onToggleLeftPanel}
+            className={`p-1.5 rounded-lg transition-colors shrink-0 ${
+              isLeftPanelOpen
+                ? 'bg-slate-100 text-blue-600 hover:bg-slate-200/70'
+                : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+            }`}
+            title={
+              isLeftPanelOpen
+                ? '左パネル（部品パレット）を閉じる'
+                : '左パネル（部品パレット）を開く'
+            }
+          >
+            <PanelLeft className="w-4 h-4" />
+          </button>
+        )}
+
         <div className="flex items-center gap-2 shrink-0">
           <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow-xs">
             <Cpu className="w-4.5 h-4.5" />
@@ -253,6 +284,23 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
           title="アプリ情報・オープンソースライセンス"
         >
           <Info className="w-4 h-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleRightPanel}
+          className={`p-1.5 rounded-lg transition-colors shrink-0 ${
+            isRightPanelOpen
+              ? 'bg-slate-100 text-blue-600 hover:bg-slate-200/70'
+              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+          }`}
+          title={
+            isRightPanelOpen
+              ? '右パネル（プロパティ・設定）を閉じる'
+              : '右パネル（プロパティ・設定）を開く'
+          }
+        >
+          <PanelRight className="w-4 h-4" />
         </button>
       </div>
     </header>

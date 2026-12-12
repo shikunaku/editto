@@ -26,6 +26,7 @@ import { FormattedSvgText } from '../symbols/FormattedSvgText';
 
 interface TimingChartEditorProps {
   svgRef: React.RefObject<SVGSVGElement | null>;
+  isRightPanelOpen?: boolean;
 }
 
 function makeSignalId(): string {
@@ -80,6 +81,7 @@ function buildWaveformPath(
  */
 export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
   svgRef,
+  isRightPanelOpen = true,
 }) => {
   const {
     project,
@@ -347,20 +349,41 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
                 );
               })}
 
-              {/* Selected Row Highlight (always excluded from export) */}
+              {/* Selected Row Highlight: Label Background + Left Indicator Bar + Subtle Wave Lane Tint (always excluded from export) */}
               {chartData.signals.map((sig, rIdx) => {
                 if (sig.id !== selectedSignalId) return null;
                 const rowTop = rulerH + rIdx * rowHeight;
                 return (
-                  <rect
-                    key={`sel_bg_${sig.id}`}
-                    x={0}
-                    y={rowTop}
-                    width={labelColW + waveAreaW}
-                    height={rowHeight}
-                    fill="rgba(59, 130, 246, 0.05)"
-                    pointerEvents="none"
-                  />
+                  <g key={`sel_bg_${sig.id}`} pointerEvents="none">
+                    {/* Label Area Highlight Background */}
+                    <rect
+                      x={0}
+                      y={rowTop + 2}
+                      width={Math.max(0, labelColW - 4)}
+                      height={Math.max(0, rowHeight - 4)}
+                      rx={4}
+                      fill="rgba(59, 130, 246, 0.14)"
+                      stroke="rgba(37, 99, 235, 0.35)"
+                      strokeWidth={1}
+                    />
+                    {/* Left Edge Accent Indicator Bar */}
+                    <rect
+                      x={0}
+                      y={rowTop + 2}
+                      width={4}
+                      height={Math.max(0, rowHeight - 4)}
+                      rx={2}
+                      fill="#2563eb"
+                    />
+                    {/* Subtle Wave Lane Tint */}
+                    <rect
+                      x={labelColW}
+                      y={rowTop}
+                      width={waveAreaW}
+                      height={rowHeight}
+                      fill="rgba(59, 130, 246, 0.045)"
+                    />
+                  </g>
                 );
               })}
             </g>
@@ -498,6 +521,7 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
       </div>
 
       {/* Right Control Sidebar */}
+      {isRightPanelOpen && (
       <aside className="w-64 bg-slate-50 border-l border-slate-200 flex flex-col h-full shrink-0 overflow-hidden">
         <div className="px-3 py-2.5 border-b border-slate-200 bg-white flex items-center gap-1.5">
           <SlidersHorizontal className="w-3.5 h-3.5 text-slate-600" />
@@ -758,6 +782,7 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
           </div>
         </div>
       </aside>
+      )}
     </div>
   );
 };

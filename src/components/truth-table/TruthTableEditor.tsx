@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Plus, SlidersHorizontal, Table2, Trash2 } from 'lucide-react';
 import {
   DEFAULT_STROKE_WIDTH,
@@ -20,6 +20,7 @@ import { FormattedSvgText } from '../symbols/FormattedSvgText';
 
 interface TruthTableEditorProps {
   svgRef: React.RefObject<SVGSVGElement | null>;
+  isRightPanelOpen?: boolean;
 }
 
 const OUTPUT_CYCLE_ORDER: TruthTableOutputVal[] = [
@@ -31,14 +32,30 @@ const OUTPUT_CYCLE_ORDER: TruthTableOutputVal[] = [
   'X',
 ];
 
+const TEXT_PRESETS = ['保持', '反転', 'セット', 'リセット', '不定'] as const;
+
 function nextOutputCellValue(current: TruthTableOutputVal): TruthTableOutputVal {
   const idx = OUTPUT_CYCLE_ORDER.indexOf(current);
-  if (idx === -1) return '0';
+  if (idx === -1) return current;
   return OUTPUT_CYCLE_ORDER[(idx + 1) % OUTPUT_CYCLE_ORDER.length];
 }
 
+function hasNonAscii(val: string): boolean {
+  return /[^\x00-\x7F]/.test(val);
+}
+
 function isSymbolicFormula(val: string): boolean {
-  return val.length > 1 || /[a-zA-Z]/.test(val);
+  return !hasNonAscii(val) && (val.length > 1 || /[a-zA-Z]/.test(val));
+}
+
+/** Estimate visual width in font-size units for both ASCII and CJK characters */
+function estimateTextUnits(raw: string): number {
+  const cleaned = raw.replace(/[_{}~^\\]/g, '');
+  let units = 0;
+  for (const ch of cleaned) {
+    units += /[^\x00-\x7F]/.test(ch) ? 1.15 : 0.65;
+  }
+  return Math.max(1.5, units);
 }
 
 /**
@@ -46,7 +63,10 @@ function isSymbolicFormula(val: string): boolean {
  * Renders with the exact report font settings and physical scale (20px = 5mm),
  * exposing `data-export-root="true"` so Word SVG+PNG copy and SVG download work seamlessly.
  */
-export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) => {
+export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
+  svgRef,
+  isRightPanelOpen = true,
+}) => {
   const { project, updateActiveTruthTable } = useCircuitStore();
   const activePage = project.pages.find((p) => p.id === project.activePageId);
   const tableData: TruthTableData =
@@ -55,6 +75,18 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
   const [focusedCell, setFocusedCell] = useState<{
     rowIdx: number;
     colIdx: number;
+  } | null>(null);
+  const [editingCell, setEditingCell] = useState<{
+    rowIdx: number;
+    colIdx: number;
+    originalValue: string;
+  } | null>(null);
+  const [editingDraft, setEditingDraft] = useState('');
+  const lastToggleRef = useRef<{
+    rowIdx: number;
+    colIdx: number;
+    originalValue: string;
+    time: number;
   } | null>(null);
 
   const fontFamily = buildSvgFontFamily(project.settings.font);
@@ -132,24 +164,7 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [focusedCell, tableData, updateActiveTruthTable]);
 
-  const handleToggleOutputCell = (rowIdx: number, colIdx: number) => {
-    setFocusedCell({ rowIdx, colIdx });
-    const nextRows = tableData.rows.map((r, rIdx) =>
-      rIdx === rowIdx
-        ? {
-            ...r,
-            outputValues: r.outputValues.map((v, cIdx) =>
-              cIdx === colIdx ? nextOutputCellValue(v) : v
-            ),
-          }
-        : r
-    );
-    updateActiveTruthTable({ ...tableData, rows: nextRows });
-  };
-
-  const handleSetFocusedCellValue = (val: string) => {
-    if (!focusedCell) return;
-    const { rowIdx, colIdx } = focusedCell;
+  const updateOutputCell = (rowIdx: number, colIdx: number, val: string) => {
     const nextRows = tableData.rows.map((r, rIdx) =>
       rIdx === rowIdx
         ? {
@@ -161,6 +176,76 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
         : r
     );
     updateActiveTruthTable({ ...tableData, rows: nextRows });
+  };
+
+  const handleToggleOutputCell = (rowIdx: number, colIdx: number) => {
+    setFocusedCell({ rowIdx, colIdx });
+    const current = tableData.rows[rowIdx]?.outputValues[colIdx] ?? '';
+    const now = Date.now();
+    // Remember pre-toggle value so a fast double-click opens inline edit with the original value
+    if (
+      !lastToggleRef.current ||
+      lastToggleRef.current.rowIdx !== rowIdx ||
+      lastToggleRef.current.colIdx !== colIdx ||
+      now - lastToggleRef.current.time > 450
+    ) {
+      lastToggleRef.current = {
+        rowIdx,
+        colIdx,
+        originalValue: current,
+        time: now,
+      };
+    }
+
+    // If the cell already holds custom text (e.g. 保持 / リセット), just select it without overwriting
+    if (!OUTPUT_CYCLE_ORDER.includes(current)) {
+      return;
+    }
+
+    updateOutputCell(rowIdx, colIdx, nextOutputCellValue(current));
+  };
+
+  const handleStartInlineEdit = (rowIdx: number, colIdx: number) => {
+    const now = Date.now();
+    let initialVal = tableData.rows[rowIdx]?.outputValues[colIdx] ?? '';
+    if (
+      lastToggleRef.current &&
+      lastToggleRef.current.rowIdx === rowIdx &&
+      lastToggleRef.current.colIdx === colIdx &&
+      now - lastToggleRef.current.time <= 450
+    ) {
+      initialVal = lastToggleRef.current.originalValue;
+      updateOutputCell(rowIdx, colIdx, initialVal);
+      lastToggleRef.current = null;
+    }
+    setFocusedCell({ rowIdx, colIdx });
+    setEditingCell({ rowIdx, colIdx, originalValue: initialVal });
+    setEditingDraft(initialVal);
+  };
+
+  const handleCommitInlineEdit = (moveDown = false) => {
+    if (!editingCell) return;
+    const { rowIdx, colIdx } = editingCell;
+    updateOutputCell(rowIdx, colIdx, editingDraft);
+    setEditingCell(null);
+    if (moveDown && rowIdx + 1 < tableData.rows.length) {
+      setFocusedCell({ rowIdx: rowIdx + 1, colIdx });
+    }
+  };
+
+  const handleCancelInlineEdit = () => {
+    if (!editingCell) return;
+    updateOutputCell(
+      editingCell.rowIdx,
+      editingCell.colIdx,
+      editingCell.originalValue
+    );
+    setEditingCell(null);
+  };
+
+  const handleSetFocusedCellValue = (val: string) => {
+    if (!focusedCell) return;
+    updateOutputCell(focusedCell.rowIdx, focusedCell.colIdx, val);
   };
 
   const handleAddInput = () => {
@@ -191,13 +276,14 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
     updateActiveTruthTable({ ...tableData, inputs: nextInputs });
   };
 
-  const handleAddOutput = () => {
+  const handleAddOutput = (presetName?: string, defaultCellVal: TruthTableOutputVal = '0') => {
     const nextName =
-      tableData.outputs.length === 0 ? 'Y' : `Y_${tableData.outputs.length + 1}`;
+      presetName ??
+      (tableData.outputs.length === 0 ? 'Y' : `Y_${tableData.outputs.length + 1}`);
     const nextOutputs = [...tableData.outputs, nextName];
     const nextRows = tableData.rows.map((r) => ({
       ...r,
-      outputValues: [...r.outputValues, '0' as TruthTableOutputVal],
+      outputValues: [...r.outputValues, defaultCellVal],
     }));
     updateActiveTruthTable({
       ...tableData,
@@ -228,28 +314,42 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
     updateActiveTruthTable({ ...tableData, outputs: nextOutputs });
   };
 
-  // --- SVG Table Geometry (aligned cleanly to 20px = 5mm report scale) ---
+  // --- SVG Table Geometry (per-column adaptive widths for both symbols & Japanese text) ---
   const numIn = tableData.inputs.length;
   const numOut = tableData.outputs.length;
   const totalCols = numIn + numOut;
-  const maxHeaderLen = Math.max(
-    ...tableData.inputs.map((s) => s.replace(/[_{}~]/g, '').length),
-    ...tableData.outputs.map((s) => s.replace(/[_{}~]/g, '').length),
-    2
-  );
-  const colW = Math.max(
-    46,
-    Math.ceil(fontSizePx * Math.max(3.2, maxHeaderLen * 0.78 + 1.2))
-  );
+  const minColW = Math.max(46, Math.ceil(fontSizePx * 3.1));
+
+  const colWidths: number[] = [];
+  for (let i = 0; i < numIn; i++) {
+    const units = Math.max(
+      estimateTextUnits(tableData.inputs[i] || `I_${i + 1}`),
+      1.5
+    );
+    colWidths.push(Math.max(minColW, Math.ceil(fontSizePx * (units + 1.4))));
+  }
+  for (let j = 0; j < numOut; j++) {
+    let maxUnits = estimateTextUnits(tableData.outputs[j] || `Y_${j + 1}`);
+    for (const row of tableData.rows) {
+      maxUnits = Math.max(maxUnits, estimateTextUnits(row.outputValues[j] ?? ''));
+    }
+    colWidths.push(Math.max(minColW, Math.ceil(fontSizePx * (maxUnits + 1.5))));
+  }
+
+  const colOffsets: number[] = [0];
+  for (let i = 0; i < totalCols; i++) {
+    colOffsets.push(colOffsets[i] + colWidths[i]);
+  }
+
   const headerH = Math.max(30, Math.ceil(fontSizePx * 2.15));
   const rowH = Math.max(26, Math.ceil(fontSizePx * 1.9));
 
   const titleOffsetY = tableData.style.showTitle && tableData.style.title.trim()
     ? Math.ceil(fontSizePx * 1.9)
     : 0;
-  const tableW = totalCols * colW;
+  const tableW = colOffsets[totalCols];
   const tableH = headerH + tableData.rows.length * rowH;
-  const sepX = numIn * colW;
+  const sepX = colOffsets[numIn];
 
   const pad = 24;
   const viewW = tableW + pad * 2;
@@ -265,20 +365,7 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
         <div className="mb-3 flex items-center gap-2 text-xs text-slate-500">
           <Table2 className="w-3.5 h-3.5 text-violet-600" />
           <span>
-            出力セルをクリックで <strong>0 → 1 → - → Q_t → ~Q_t → X</strong> 切替（キーボード{' '}
-            <kbd className="px-1 py-0.5 bg-white border border-slate-300 rounded text-[10px]">
-              0
-            </kbd>{' '}
-            <kbd className="px-1 py-0.5 bg-white border border-slate-300 rounded text-[10px]">
-              1
-            </kbd>{' '}
-            <kbd className="px-1 py-0.5 bg-white border border-slate-300 rounded text-[10px]">
-              -
-            </kbd>{' '}
-            <kbd className="px-1 py-0.5 bg-white border border-slate-300 rounded text-[10px]">
-              X
-            </kbd>{' '}
-            直接入力可）
+            出力セルを<strong>クリック</strong>で値切替・<strong>ダブルクリック</strong>で任意テキスト（保持・セット等）を直接入力
           </span>
         </div>
 
@@ -387,7 +474,7 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
                 {Array.from({ length: totalCols - 1 }, (_, i) => i + 1).map(
                   (colIdx) => {
                     if (colIdx === numIn) return null;
-                    const x = colIdx * colW;
+                    const x = colOffsets[colIdx];
                     return (
                       <line
                         key={`v_${colIdx}`}
@@ -443,30 +530,37 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
                 )}
 
                 {/* Header Texts */}
-                {tableData.inputs.map((name, idx) => (
-                  <FormattedSvgText
-                    key={`in_h_${idx}`}
-                    text={name || `I_${idx + 1}`}
-                    x={idx * colW + colW / 2}
-                    y={headerH / 2 + fontSizePx * 0.35}
-                    textAnchor="middle"
-                    fontFamily={fontFamily}
-                    fontSizePx={fontSizePx}
-                    italic
-                  />
-                ))}
-                {tableData.outputs.map((name, idx) => (
-                  <FormattedSvgText
-                    key={`out_h_${idx}`}
-                    text={name || `Y_${idx + 1}`}
-                    x={(numIn + idx) * colW + colW / 2}
-                    y={headerH / 2 + fontSizePx * 0.35}
-                    textAnchor="middle"
-                    fontFamily={fontFamily}
-                    fontSizePx={fontSizePx}
-                    italic
-                  />
-                ))}
+                {tableData.inputs.map((name, idx) => {
+                  const text = name || `I_${idx + 1}`;
+                  return (
+                    <FormattedSvgText
+                      key={`in_h_${idx}`}
+                      text={text}
+                      x={colOffsets[idx] + colWidths[idx] / 2}
+                      y={headerH / 2 + fontSizePx * 0.35}
+                      textAnchor="middle"
+                      fontFamily={fontFamily}
+                      fontSizePx={fontSizePx}
+                      italic={!hasNonAscii(text)}
+                    />
+                  );
+                })}
+                {tableData.outputs.map((name, idx) => {
+                  const text = name || `Y_${idx + 1}`;
+                  const colIdx = numIn + idx;
+                  return (
+                    <FormattedSvgText
+                      key={`out_h_${idx}`}
+                      text={text}
+                      x={colOffsets[colIdx] + colWidths[colIdx] / 2}
+                      y={headerH / 2 + fontSizePx * 0.35}
+                      textAnchor="middle"
+                      fontFamily={fontFamily}
+                      fontSizePx={fontSizePx}
+                      italic={!hasNonAscii(text)}
+                    />
+                  );
+                })}
 
                 {/* Data Cells */}
                 {tableData.rows.map((row, rIdx) => {
@@ -479,7 +573,7 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
                       {row.inputValues.map((bit, cIdx) => (
                         <text
                           key={`in_${rIdx}_${cIdx}`}
-                          x={cIdx * colW + colW / 2}
+                          x={colOffsets[cIdx] + colWidths[cIdx] / 2}
                           y={textY}
                           textAnchor="middle"
                           fill="#000000"
@@ -490,19 +584,24 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
                         </text>
                       ))}
 
-                      {/* Output Values (clickable cells) */}
+                      {/* Output Values (clickable & double-click inline editable cells) */}
                       {row.outputValues.map((val, cIdx) => {
-                        const cellX = (numIn + cIdx) * colW;
+                        const absCol = numIn + cIdx;
+                        const cellX = colOffsets[absCol];
+                        const cellW = colWidths[absCol];
                         const isFocused =
                           focusedCell?.rowIdx === rIdx &&
                           focusedCell?.colIdx === cIdx;
+                        const isEditing =
+                          editingCell?.rowIdx === rIdx &&
+                          editingCell?.colIdx === cIdx;
                         return (
                           <g key={`out_${rIdx}_${cIdx}`}>
                             {/* Interactive click target & focus highlight (excluded from export) */}
                             <rect
                               x={cellX + 1.5}
                               y={rowTop + 1}
-                              width={colW - 3}
+                              width={Math.max(4, cellW - 3)}
                               height={rowH - 2}
                               fill={
                                 isFocused
@@ -517,18 +616,53 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
                                 e.stopPropagation();
                                 handleToggleOutputCell(rIdx, cIdx);
                               }}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                handleStartInlineEdit(rIdx, cIdx);
+                              }}
                             />
-                            <g pointerEvents="none">
-                              <FormattedSvgText
-                                text={val}
-                                x={cellX + colW / 2}
-                                y={textY}
-                                textAnchor="middle"
-                                fontFamily={fontFamily}
-                                fontSizePx={fontSizePx}
-                                italic={isSymbolicFormula(val) && val !== 'X' && val !== 'Z'}
-                              />
-                            </g>
+                            {isEditing ? (
+                              <foreignObject
+                                x={cellX + 2}
+                                y={rowTop + 2}
+                                width={Math.max(36, cellW - 4)}
+                                height={Math.max(20, rowH - 4)}
+                                data-export-ignore="true"
+                              >
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={editingDraft}
+                                  onFocus={(e) => e.currentTarget.select()}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => setEditingDraft(e.target.value)}
+                                  onBlur={() => handleCommitInlineEdit(false)}
+                                  onKeyDown={(e) => {
+                                    e.stopPropagation();
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleCommitInlineEdit(true);
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      handleCancelInlineEdit();
+                                    }
+                                  }}
+                                  className="w-full h-full px-1 text-center text-xs bg-white text-slate-900 border border-blue-500 rounded-xs outline-none shadow-xs"
+                                />
+                              </foreignObject>
+                            ) : (
+                              <g pointerEvents="none">
+                                <FormattedSvgText
+                                  text={val}
+                                  x={cellX + cellW / 2}
+                                  y={textY}
+                                  textAnchor="middle"
+                                  fontFamily={fontFamily}
+                                  fontSizePx={fontSizePx}
+                                  italic={isSymbolicFormula(val) && val !== 'X' && val !== 'Z'}
+                                />
+                              </g>
+                            )}
                           </g>
                         );
                       })}
@@ -542,6 +676,7 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
       </div>
 
       {/* Right Control Sidebar */}
+      {isRightPanelOpen && (
       <aside className="w-64 bg-slate-50 border-l border-slate-200 flex flex-col h-full shrink-0 overflow-hidden">
         <div className="px-3 py-2.5 border-b border-slate-200 bg-white flex items-center gap-1.5">
           <SlidersHorizontal className="w-3.5 h-3.5 text-slate-600" />
@@ -565,7 +700,7 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
                   ] ?? ''
                 }
                 onChange={(e) => handleSetFocusedCellValue(e.target.value)}
-                placeholder="例: 0, 1, -, Q_t, ~Q_t"
+                placeholder="例: 0, 1, Q_t, 保持, リセット"
                 className="w-full px-2 py-1 text-xs bg-white border border-blue-300 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
               <div className="flex flex-wrap gap-1 pt-0.5">
@@ -577,6 +712,18 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
                     className="px-1.5 py-0.5 text-[10px] rounded border border-blue-200 bg-white hover:bg-blue-100 text-slate-700"
                   >
                     {preset}
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap gap-1 pt-0.5 border-t border-blue-100">
+                {TEXT_PRESETS.map((label) => (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => handleSetFocusedCellValue(label)}
+                    className="px-1.5 py-0.5 text-[10px] rounded border border-violet-200 bg-white hover:bg-violet-50 text-violet-800"
+                  >
+                    {label}
                   </button>
                 ))}
               </div>
@@ -632,14 +779,24 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
               <span className="font-semibold text-slate-700">
                 出力変数 ({tableData.outputs.length})
               </span>
-              <button
-                type="button"
-                onClick={handleAddOutput}
-                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded"
-              >
-                <Plus className="w-3 h-3" />
-                追加
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleAddOutput('動作', '保持')}
+                  className="inline-flex items-center gap-0.5 text-[10px] font-medium text-violet-700 hover:text-violet-800 bg-violet-50 hover:bg-violet-100 px-1.5 py-0.5 rounded"
+                  title="日本語の動作説明列を追加"
+                >
+                  +動作列
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAddOutput()}
+                  className="inline-flex items-center gap-0.5 text-[11px] font-medium text-blue-600 hover:text-blue-700 bg-blue-50 hover:bg-blue-100 px-2 py-0.5 rounded"
+                >
+                  <Plus className="w-3 h-3" />
+                  追加
+                </button>
+              </div>
             </div>
             <div className="space-y-1.5">
               {tableData.outputs.map((name, idx) => (
@@ -776,6 +933,7 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({ svgRef }) =>
           </div>
         </div>
       </aside>
+      )}
     </div>
   );
 };
