@@ -1,0 +1,1849 @@
+import { create } from 'zustand';
+import {
+  FLIP_FLOP_TYPES,
+  MULTI_INPUT_GATE_TYPES,
+  PALETTE_ITEMS,
+  TRANSISTOR_TYPES,
+  type CircuitComponent,
+  type CircuitPage,
+  type CircuitProject,
+  type ComponentType,
+  type CustomICTemplate,
+  type EditorMode,
+  type MyICGroupTemplate,
+  type PageKind,
+  type PinRef,
+  type Point,
+  type TimingChartData,
+  type TruthTableData,
+  type Wire,
+} from '../types/circuit';
+import {
+  DEFAULT_PLACEMENT_SETTINGS,
+  DEFAULT_PROJECT_SETTINGS,
+  type DefaultPlacementSettings,
+  type FontSettings,
+  type GridSettings,
+} from '../types/settings';
+import {
+  findNearestPin,
+  getComponentWorldBounds,
+  nextRotation,
+  resolvePinPosition,
+  rotatePoint,
+  snapToGrid,
+} from '../utils/geometry';
+import {
+  createDefaultPage,
+  createDefaultTimingChartData,
+  loadAutoBackup,
+  saveAutoBackup,
+} from '../utils/projectStorage';
+import { createDefaultTruthTableData } from '../utils/logicEvaluator';
+import {
+  computeDraftSegmentPoints,
+  getWirePolyline,
+  isPointOnSegment,
+  pointsEqual,
+} from '../utils/router';
+
+interface HistorySnapshot {
+  pages: CircuitPage[];
+  activePageId: string;
+  customICTemplates: CustomICTemplate[];
+}
+
+export interface ActiveWireDraft {
+  fromPin: PinRef | null;
+  fromPoint: Point;
+  waypoints: Point[];
+}
+
+export interface InternalClipboard {
+  sourcePageId: string;
+  components: CircuitComponent[];
+  wires: Wire[];
+  pasteCount: number;
+}
+
+export interface ToastMessage {
+  id: number;
+  message: string;
+  type: 'success' | 'info' | 'error';
+}
+
+export type ActiveTool = 'select' | 'pan';
+export type WireRoutingMode = 'orthogonal' | 'diagonal';
+
+const MAX_HISTORY = 100;
+const MY_IC_STORAGE_KEY = 'editto_my_ic_templates_v1';
+const DEFAULTS_STORAGE_KEY = 'editto_default_placement_v1';
+
+function loadSavedMyICs(): MyICGroupTemplate[] {
+  try {
+    const raw = window.localStorage.getItem(MY_IC_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistMyICs(templates: MyICGroupTemplate[]): void {
+  try {
+    window.localStorage.setItem(MY_IC_STORAGE_KEY, JSON.stringify(templates));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function loadSavedDefaults(): DefaultPlacementSettings {
+  try {
+    const raw = window.localStorage.getItem(DEFAULTS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_PLACEMENT_SETTINGS };
+    return { ...DEFAULT_PLACEMENT_SETTINGS, ...JSON.parse(raw) };
+  } catch {
+    return { ...DEFAULT_PLACEMENT_SETTINGS };
+  }
+}
+
+function persistDefaults(defaults: DefaultPlacementSettings): void {
+  try {
+    window.localStorage.setItem(DEFAULTS_STORAGE_KEY, JSON.stringify(defaults));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function generateId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+/** Keep pages[] and active mirror (components/wires) strictly synchronized */
+function withActivePageData(
+  project: CircuitProject,
+  components: CircuitComponent[],
+  wires: Wire[]
+): CircuitProject {
+  const pages = project.pages.map((p) =>
+    p.id === project.activePageId ? { ...p, components, wires } : p
+  );
+  return {
+    ...project,
+    pages,
+    components,
+    wires,
+  };
+}
+
+function cloneSnapshot(project: CircuitProject): HistorySnapshot {
+  const synced = withActivePageData(project, project.components, project.wires);
+  return {
+    pages: structuredClone(synced.pages),
+    activePageId: synced.activePageId,
+    customICTemplates: structuredClone(synced.customICTemplates),
+  };
+}
+
+/** Sync wire endpoints attached to pins after a component moves, rotates, or resizes */
+function syncWiresForComponents(
+  wires: Wire[],
+  components: CircuitComponent[]
+): Wire[] {
+  return wires.map((wire) => {
+    let changed = false;
+    let fromPoint = wire.fromPoint;
+    let toPoint = wire.toPoint;
+
+    if (wire.fromPin) {
+      const resolved = resolvePinPosition(
+        components,
+        wire.fromPin.componentId,
+        wire.fromPin.pinId
+      );
+      if (resolved && !pointsEqual(resolved, fromPoint, 0.01)) {
+        fromPoint = resolved;
+        changed = true;
+      }
+    }
+    if (wire.toPin) {
+      const resolved = resolvePinPosition(
+        components,
+        wire.toPin.componentId,
+        wire.toPin.pinId
+      );
+      if (resolved && !pointsEqual(resolved, toPoint, 0.01)) {
+        toPoint = resolved;
+        changed = true;
+      }
+    }
+
+    return changed ? { ...wire, fromPoint, toPoint } : wire;
+  });
+}
+
+function getNextLabel(
+  components: CircuitComponent[],
+  prefix: string
+): string {
+  if (!prefix || prefix === 'GND') return '';
+  if (prefix === 'TEXT' || prefix === 'VCC') return 'Vcc';
+  let index = 1;
+  const existing = new Set(components.map((c) => c.label));
+  while (existing.has(`${prefix}${index}`)) {
+    index += 1;
+  }
+  return `${prefix}${index}`;
+}
+
+interface CircuitStoreState {
+  project: CircuitProject;
+  past: HistorySnapshot[];
+  future: HistorySnapshot[];
+
+  // Saved composite "My IC" templates (persisted in localStorage & .edit files)
+  myICTemplates: MyICGroupTemplate[];
+
+  // Cross-page internal clipboard
+  clipboard: InternalClipboard | null;
+
+  // Multi-selection & interaction state
+  activeTool: ActiveTool;
+  wireRoutingMode: WireRoutingMode;
+  selectedIds: string[];
+  placingType: ComponentType | null;
+  placingCustomICId: string | null;
+  placingInlineIC: CustomICTemplate | null;
+  placingGroupTemplate: MyICGroupTemplate | null;
+  activeWireDraft: ActiveWireDraft | null;
+  isCustomICModalOpen: boolean;
+  isDefaultSettingsModalOpen: boolean;
+  isSaveMyICModalOpen: boolean;
+  isAboutModalOpen: boolean;
+  /** Incremented on project load to force canvas viewport re-sync even when activePageId matches */
+  viewportSyncNonce: number;
+  toast: ToastMessage | null;
+
+  // Project & Settings
+  setProjectName: (name: string) => void;
+  setMode: (mode: EditorMode) => void;
+  setActiveTool: (tool: ActiveTool) => void;
+  setWireRoutingMode: (mode: WireRoutingMode) => void;
+  updateFontSettings: (patch: Partial<FontSettings>) => void;
+  updateGridSettings: (patch: Partial<GridSettings>) => void;
+  updateDefaultSettings: (patch: Partial<DefaultPlacementSettings>) => void;
+
+  // Multi-page (Slide / Sheet) management
+  addPage: (kind?: PageKind, name?: string) => void;
+  createTruthTablePage: (name: string, data: TruthTableData) => void;
+  updateActiveTruthTable: (data: TruthTableData) => void;
+  updateActiveTimingChart: (data: TimingChartData, recordHistory?: boolean) => void;
+  switchPage: (pageId: string) => void;
+  renamePage: (pageId: string, name: string) => void;
+  duplicatePage: (pageId: string) => void;
+  deletePage: (pageId: string) => void;
+  reorderPages: (fromIndex: number, toIndex: number) => void;
+  updateActivePageViewport: (zoom: number, pan: Point) => void;
+
+  // Selection & placement
+  setSelection: (ids: string[]) => void;
+  selectSingle: (id: string) => void;
+  toggleSelection: (id: string) => void;
+  clearSelection: () => void;
+  setPlacingComponent: (type: ComponentType | null, customICId?: string | null) => void;
+  setPlacingInlineIC: (template: CustomICTemplate | null) => void;
+  setPlacingGroupTemplate: (template: MyICGroupTemplate | null) => void;
+  setCustomICModalOpen: (open: boolean) => void;
+  setDefaultSettingsModalOpen: (open: boolean) => void;
+  setSaveMyICModalOpen: (open: boolean) => void;
+  setAboutModalOpen: (open: boolean) => void;
+
+  // Cross-page Copy & Paste
+  copySelectionToInternalClipboard: () => number;
+  pasteFromInternalClipboard: () => number;
+
+  // History transaction for smooth dragging / resizing
+  pushHistorySnapshot: () => void;
+
+  // Component & Group CRUD
+  addComponent: (
+    type: ComponentType,
+    position: Point,
+    customICTemplateId?: string,
+    inlineICTemplate?: CustomICTemplate
+  ) => string;
+  placeGroupTemplate: (template: MyICGroupTemplate, position: Point) => void;
+  moveElementsByDelta: (ids: string[], dx: number, dy: number) => void;
+  rotateComponent: (id: string) => void;
+  rotateSelection: () => void;
+  updateComponent: (id: string, patch: Partial<CircuitComponent>, recordHistory?: boolean) => void;
+  deleteSelection: () => void;
+
+  // Wire drafting & CRUD
+  startWire: (fromPin: PinRef | null, fromPoint: Point) => void;
+  addWireWaypoint: (point: Point, forceDiagonal?: boolean) => void;
+  finishWire: (toPin: PinRef | null, toPoint: Point, forceDiagonal?: boolean) => void;
+  cancelWire: () => void;
+
+  // Custom IC & My IC Templates
+  addCustomICTemplate: (template: CustomICTemplate) => void;
+  deleteCustomICTemplate: (id: string) => void;
+  saveSelectionAsMyIC: (name: string, description?: string) => MyICGroupTemplate | null;
+  renameMyICTemplate: (id: string, newName: string) => void;
+  deleteMyICTemplate: (id: string) => void;
+  importMyICTemplates: (templates: MyICGroupTemplate[]) => number;
+
+  // Undo / Redo
+  undo: () => void;
+  redo: () => void;
+  canUndo: () => boolean;
+  canRedo: () => boolean;
+
+  // Project-level file load / clear
+  loadEditProject: (project: CircuitProject, myICTemplates: MyICGroupTemplate[]) => void;
+  clearCanvas: () => void;
+
+  // Toast notifications
+  showToast: (message: string, type?: 'success' | 'info' | 'error') => void;
+  clearToast: () => void;
+}
+
+function buildInitialState(): {
+  project: CircuitProject;
+  myICTemplates: MyICGroupTemplate[];
+} {
+  const savedDefaults = loadSavedDefaults();
+  const savedMyICs = loadSavedMyICs();
+  const backup = loadAutoBackup();
+
+  if (backup) {
+    // Merge saved localStorage MyICs with any MyICs from auto-backup (by ID)
+    const mergedMap = new Map<string, MyICGroupTemplate>();
+    for (const t of savedMyICs) mergedMap.set(t.id, t);
+    for (const t of backup.myICTemplates) mergedMap.set(t.id, t);
+    return {
+      project: backup.project,
+      myICTemplates: Array.from(mergedMap.values()),
+    };
+  }
+
+  const firstPage = createDefaultPage('page_1', 'メイン回路');
+  const project: CircuitProject = {
+    appName: 'Editto',
+    version: '1.0.0',
+    projectName: '回路図プロジェクト',
+    mode: 'circuit',
+    settings: {
+      ...structuredClone(DEFAULT_PROJECT_SETTINGS),
+      font: {
+        latinFont: savedDefaults.defaultLatinFont,
+        japaneseFont: savedDefaults.defaultJapaneseFont,
+        fontSizePt: savedDefaults.defaultFontSizePt,
+      },
+      defaults: savedDefaults,
+    },
+    pages: [firstPage],
+    activePageId: firstPage.id,
+    components: [],
+    wires: [],
+    customICTemplates: [],
+  };
+
+  return { project, myICTemplates: savedMyICs };
+}
+
+const initial = buildInitialState();
+
+export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
+  project: initial.project,
+  past: [],
+  future: [],
+  myICTemplates: initial.myICTemplates,
+  clipboard: null,
+
+  activeTool: 'select',
+  wireRoutingMode: 'orthogonal',
+  selectedIds: [],
+  placingType: null,
+  placingCustomICId: null,
+  placingInlineIC: null,
+  placingGroupTemplate: null,
+  activeWireDraft: null,
+  isCustomICModalOpen: false,
+  isDefaultSettingsModalOpen: false,
+  isSaveMyICModalOpen: false,
+  isAboutModalOpen: false,
+  viewportSyncNonce: 0,
+  toast: null,
+
+  setProjectName: (name) =>
+    set((state) => ({
+      project: { ...state.project, projectName: name },
+    })),
+
+  setMode: (mode) =>
+    set((state) => ({
+      project: { ...state.project, mode },
+    })),
+
+  setActiveTool: (tool) =>
+    set((state) => ({
+      activeTool: tool,
+      placingType: tool === 'pan' ? null : state.placingType,
+      placingCustomICId: tool === 'pan' ? null : state.placingCustomICId,
+      placingInlineIC: tool === 'pan' ? null : state.placingInlineIC,
+      placingGroupTemplate: tool === 'pan' ? null : state.placingGroupTemplate,
+      activeWireDraft: tool === 'pan' ? null : state.activeWireDraft,
+    })),
+
+  setWireRoutingMode: (mode) => set({ wireRoutingMode: mode }),
+
+  updateFontSettings: (patch) =>
+    set((state) => ({
+      project: {
+        ...state.project,
+        settings: {
+          ...state.project.settings,
+          font: { ...state.project.settings.font, ...patch },
+        },
+      },
+    })),
+
+  updateGridSettings: (patch) =>
+    set((state) => ({
+      project: {
+        ...state.project,
+        settings: {
+          ...state.project.settings,
+          grid: { ...state.project.settings.grid, ...patch },
+        },
+      },
+    })),
+
+  updateDefaultSettings: (patch) =>
+    set((state) => {
+      const nextDefaults = { ...state.project.settings.defaults, ...patch };
+      persistDefaults(nextDefaults);
+      const nextFont = {
+        ...state.project.settings.font,
+        ...(patch.defaultLatinFont !== undefined
+          ? { latinFont: patch.defaultLatinFont }
+          : {}),
+        ...(patch.defaultJapaneseFont !== undefined
+          ? { japaneseFont: patch.defaultJapaneseFont }
+          : {}),
+        ...(patch.defaultFontSizePt !== undefined
+          ? { fontSizePt: patch.defaultFontSizePt }
+          : {}),
+      };
+      return {
+        project: {
+          ...state.project,
+          settings: {
+            ...state.project.settings,
+            font: nextFont,
+            defaults: nextDefaults,
+          },
+        },
+      };
+    }),
+
+  // --- Multi-page Management ---
+  addPage: (kind = 'circuit', name) =>
+    set((state) => {
+      const synced = withActivePageData(
+        state.project,
+        state.project.components,
+        state.project.wires
+      );
+      const nextNum = synced.pages.length + 1;
+      const defaultLabel =
+        kind === 'timing-chart'
+          ? `タイムチャート ${nextNum}`
+          : kind === 'truth-table'
+            ? `真理値表 ${nextNum}`
+            : `回路図 ${nextNum}`;
+      const newPage = createDefaultPage(
+        generateId('page'),
+        name?.trim() || defaultLabel,
+        kind
+      );
+      if (kind === 'truth-table') {
+        newPage.truthTable = createDefaultTruthTableData();
+      } else if (kind === 'timing-chart') {
+        newPage.timingChart = createDefaultTimingChartData();
+      }
+      return {
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(synced)],
+        future: [],
+        project: {
+          ...synced,
+          mode: kind,
+          pages: [...synced.pages, newPage],
+          activePageId: newPage.id,
+          components: [],
+          wires: [],
+        },
+        selectedIds: [],
+        activeWireDraft: null,
+      };
+    }),
+
+  createTruthTablePage: (name, data) =>
+    set((state) => {
+      const synced = withActivePageData(
+        state.project,
+        state.project.components,
+        state.project.wires
+      );
+      const newPage = createDefaultPage(
+        generateId('page'),
+        name.trim() || `真理値表 ${synced.pages.length + 1}`,
+        'truth-table'
+      );
+      newPage.truthTable = structuredClone(data);
+      return {
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(synced)],
+        future: [],
+        project: {
+          ...synced,
+          mode: 'truth-table',
+          pages: [...synced.pages, newPage],
+          activePageId: newPage.id,
+          components: [],
+          wires: [],
+        },
+        selectedIds: [],
+        activeWireDraft: null,
+      };
+    }),
+
+  updateActiveTruthTable: (data) =>
+    set((state) => ({
+      past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+      future: [],
+      project: {
+        ...state.project,
+        pages: state.project.pages.map((p) =>
+          p.id === state.project.activePageId ? { ...p, truthTable: data } : p
+        ),
+      },
+    })),
+
+  updateActiveTimingChart: (data, recordHistory = true) =>
+    set((state) => ({
+      past: recordHistory
+        ? [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)]
+        : state.past,
+      future: recordHistory ? [] : state.future,
+      project: {
+        ...state.project,
+        pages: state.project.pages.map((p) =>
+          p.id === state.project.activePageId ? { ...p, timingChart: data } : p
+        ),
+      },
+    })),
+
+  switchPage: (pageId) =>
+    set((state) => {
+      if (state.project.activePageId === pageId) return state;
+      const synced = withActivePageData(
+        state.project,
+        state.project.components,
+        state.project.wires
+      );
+      const target = synced.pages.find((p) => p.id === pageId);
+      if (!target) return state;
+
+      return {
+        project: {
+          ...synced,
+          mode: target.kind ?? 'circuit',
+          activePageId: target.id,
+          components: target.components,
+          wires: target.wires,
+        },
+        selectedIds: [],
+        activeWireDraft: null,
+      };
+    }),
+
+  renamePage: (pageId, name) =>
+    set((state) => {
+      const trimmed = name.trim();
+      if (!trimmed) return state;
+      return {
+        project: {
+          ...state.project,
+          pages: state.project.pages.map((p) =>
+            p.id === pageId ? { ...p, name: trimmed } : p
+          ),
+        },
+      };
+    }),
+
+  duplicatePage: (pageId) =>
+    set((state) => {
+      const synced = withActivePageData(
+        state.project,
+        state.project.components,
+        state.project.wires
+      );
+      const sourceIdx = synced.pages.findIndex((p) => p.id === pageId);
+      if (sourceIdx === -1) return state;
+      const source = synced.pages[sourceIdx];
+
+      const clonedPage: CircuitPage = {
+        ...structuredClone(source),
+        id: generateId('page'),
+        name: `${source.name} (コピー)`,
+      };
+      const nextPages = [...synced.pages];
+      nextPages.splice(sourceIdx + 1, 0, clonedPage);
+
+      return {
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(synced)],
+        future: [],
+        project: {
+          ...synced,
+          pages: nextPages,
+          activePageId: clonedPage.id,
+          components: clonedPage.components,
+          wires: clonedPage.wires,
+        },
+        selectedIds: [],
+        activeWireDraft: null,
+      };
+    }),
+
+  deletePage: (pageId) =>
+    set((state) => {
+      if (state.project.pages.length <= 1) return state;
+      const synced = withActivePageData(
+        state.project,
+        state.project.components,
+        state.project.wires
+      );
+      const idx = synced.pages.findIndex((p) => p.id === pageId);
+      if (idx === -1) return state;
+
+      const nextPages = synced.pages.filter((p) => p.id !== pageId);
+      const nextActive =
+        synced.activePageId === pageId
+          ? nextPages[Math.max(0, idx - 1)]
+          : nextPages.find((p) => p.id === synced.activePageId) ?? nextPages[0];
+
+      return {
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(synced)],
+        future: [],
+        project: {
+          ...synced,
+          pages: nextPages,
+          activePageId: nextActive.id,
+          components: nextActive.components,
+          wires: nextActive.wires,
+        },
+        selectedIds: [],
+        activeWireDraft: null,
+      };
+    }),
+
+  reorderPages: (fromIndex, toIndex) =>
+    set((state) => {
+      if (
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= state.project.pages.length ||
+        toIndex >= state.project.pages.length
+      ) {
+        return state;
+      }
+      const nextPages = [...state.project.pages];
+      const [moved] = nextPages.splice(fromIndex, 1);
+      nextPages.splice(toIndex, 0, moved);
+      return {
+        project: {
+          ...state.project,
+          pages: nextPages,
+        },
+      };
+    }),
+
+  updateActivePageViewport: (zoom, pan) =>
+    set((state) => ({
+      project: {
+        ...state.project,
+        pages: state.project.pages.map((p) =>
+          p.id === state.project.activePageId ? { ...p, zoom, pan } : p
+        ),
+      },
+    })),
+
+  // --- Selection & Placement ---
+  setSelection: (ids) => set({ selectedIds: Array.from(new Set(ids)) }),
+  selectSingle: (id) => set({ selectedIds: [id] }),
+
+  toggleSelection: (id) =>
+    set((state) => {
+      const exists = state.selectedIds.includes(id);
+      return {
+        selectedIds: exists
+          ? state.selectedIds.filter((item) => item !== id)
+          : [...state.selectedIds, id],
+      };
+    }),
+
+  clearSelection: () => set({ selectedIds: [] }),
+
+  setPlacingComponent: (type, customICId = null) =>
+    set((state) => ({
+      activeTool: type ? 'select' : state.activeTool,
+      placingType: type,
+      placingCustomICId: customICId,
+      placingInlineIC: null,
+      placingGroupTemplate: null,
+      activeWireDraft: null,
+    })),
+
+  setPlacingInlineIC: (template) =>
+    set((state) => ({
+      activeTool: template ? 'select' : state.activeTool,
+      placingType: template ? 'custom_ic' : null,
+      placingCustomICId: null,
+      placingInlineIC: template,
+      placingGroupTemplate: null,
+      activeWireDraft: null,
+    })),
+
+  setPlacingGroupTemplate: (template) =>
+    set((state) => ({
+      activeTool: template ? 'select' : state.activeTool,
+      placingType: null,
+      placingCustomICId: null,
+      placingInlineIC: null,
+      placingGroupTemplate: template,
+      activeWireDraft: null,
+    })),
+
+  setCustomICModalOpen: (open) => set({ isCustomICModalOpen: open }),
+  setDefaultSettingsModalOpen: (open) => set({ isDefaultSettingsModalOpen: open }),
+  setSaveMyICModalOpen: (open) => set({ isSaveMyICModalOpen: open }),
+  setAboutModalOpen: (open) => set({ isAboutModalOpen: open }),
+
+  // --- Cross-Page Copy & Paste ---
+  copySelectionToInternalClipboard: () => {
+    const state = get();
+    const selectedSet = new Set(state.selectedIds);
+    const comps = state.project.components.filter((c) => selectedSet.has(c.id));
+    const compIds = new Set(comps.map((c) => c.id));
+    const wires = state.project.wires.filter((w) => {
+      if (selectedSet.has(w.id)) return true;
+      const fromIn = Boolean(w.fromPin && compIds.has(w.fromPin.componentId));
+      const toIn = Boolean(w.toPin && compIds.has(w.toPin.componentId));
+      return fromIn && toIn;
+    });
+
+    if (comps.length === 0 && wires.length === 0) return 0;
+
+    set({
+      clipboard: {
+        sourcePageId: state.project.activePageId,
+        components: structuredClone(comps),
+        wires: structuredClone(wires),
+        pasteCount: 0,
+      },
+    });
+    return comps.length + wires.length;
+  },
+
+  pasteFromInternalClipboard: () => {
+    const state = get();
+    const clip = state.clipboard;
+    if (!clip || (clip.components.length === 0 && clip.wires.length === 0)) {
+      return 0;
+    }
+
+    const gridSize = state.project.settings.grid.gridSize;
+    const isSamePage = clip.sourcePageId === state.project.activePageId;
+    const nextPasteCount = clip.pasteCount + 1;
+    const offset = isSamePage ? nextPasteCount * gridSize : 0;
+
+    const idMap = new Map<string, string>();
+    const compIdSet = new Set(clip.components.map((c) => c.id));
+
+    const newComponents: CircuitComponent[] = clip.components.map((orig) => {
+      const newId = generateId('cmp');
+      idMap.set(orig.id, newId);
+      const cloned = structuredClone(orig);
+      return {
+        ...cloned,
+        id: newId,
+        x: snapToGrid(orig.x + offset, gridSize),
+        y: snapToGrid(orig.y + offset, gridSize),
+      };
+    });
+
+    const newWires: Wire[] = clip.wires.map((orig) => {
+      const cloned = structuredClone(orig);
+      return {
+        ...cloned,
+        id: generateId('wire'),
+        fromPin:
+          cloned.fromPin && compIdSet.has(cloned.fromPin.componentId)
+            ? {
+                componentId:
+                  idMap.get(cloned.fromPin.componentId) ?? cloned.fromPin.componentId,
+                pinId: cloned.fromPin.pinId,
+              }
+            : null,
+        toPin:
+          cloned.toPin && compIdSet.has(cloned.toPin.componentId)
+            ? {
+                componentId:
+                  idMap.get(cloned.toPin.componentId) ?? cloned.toPin.componentId,
+                pinId: cloned.toPin.pinId,
+              }
+            : null,
+        fromPoint: {
+          x: snapToGrid(cloned.fromPoint.x + offset, gridSize),
+          y: snapToGrid(cloned.fromPoint.y + offset, gridSize),
+        },
+        toPoint: {
+          x: snapToGrid(cloned.toPoint.x + offset, gridSize),
+          y: snapToGrid(cloned.toPoint.y + offset, gridSize),
+        },
+        waypoints: cloned.waypoints.map((wp) => ({
+          x: snapToGrid(wp.x + offset, gridSize),
+          y: snapToGrid(wp.y + offset, gridSize),
+        })),
+      };
+    });
+
+    const mergedComponents = [...state.project.components, ...newComponents];
+    const syncedNewWires = syncWiresForComponents(newWires, mergedComponents);
+    const mergedWires = [...state.project.wires, ...syncedNewWires];
+
+    set((s) => ({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(s.project)],
+      future: [],
+      project: withActivePageData(s.project, mergedComponents, mergedWires),
+      clipboard: s.clipboard ? { ...s.clipboard, pasteCount: nextPasteCount } : null,
+      selectedIds: [
+        ...newComponents.map((c) => c.id),
+        ...syncedNewWires.map((w) => w.id),
+      ],
+    }));
+
+    return newComponents.length + syncedNewWires.length;
+  },
+
+  pushHistorySnapshot: () =>
+    set((state) => ({
+      past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+      future: [],
+    })),
+
+  addComponent: (type, position, customICTemplateId, inlineICTemplate) => {
+    const state = get();
+    const gridSize = state.project.settings.grid.gridSize;
+    const defaults = state.project.settings.defaults;
+    const x = snapToGrid(position.x, gridSize);
+    const y = snapToGrid(position.y, gridSize);
+
+    const id = generateId('cmp');
+    let label = '';
+    let value = '';
+    let customICData: CustomICTemplate | undefined;
+    let frameData: CircuitComponent['frameData'];
+
+    if (type === 'custom_ic') {
+      const tpl =
+        inlineICTemplate ??
+        state.project.customICTemplates.find((t) => t.id === customICTemplateId);
+      if (tpl) {
+        customICData = {
+          ...structuredClone(tpl),
+          showPinNumbers: tpl.showPinNumbers ?? defaults.dipDefaultShowPinNumbers,
+        };
+        label = getNextLabel(state.project.components, 'IC');
+        value = tpl.modelName;
+      } else {
+        label = getNextLabel(state.project.components, 'IC');
+        value = 'IC';
+      }
+    } else {
+      const meta = PALETTE_ITEMS.find((p) => p.type === type);
+      const prefix = meta?.defaultPrefix ?? 'X';
+      label = getNextLabel(state.project.components, prefix);
+      value =
+        type === 'resistor'
+          ? defaults.defaultResistorValue
+          : type === 'capacitor'
+            ? defaults.defaultCapacitorValue
+            : meta?.defaultValue ?? '';
+      if (type === 'ic_frame') {
+        frameData = {
+          width: 240,
+          height: 160,
+          lineStyle: 'dashed',
+        };
+      }
+    }
+
+    const isText = type === 'text_label';
+    const isCustomIC = type === 'custom_ic';
+    const isNoLabelDefault =
+      type === 'gnd' || type === 'gnd_slash' || type === 'node_dot' || isCustomIC;
+
+    const isFF = FLIP_FLOP_TYPES.includes(type);
+    const ffConfig = isFF
+      ? {
+          showClock: type !== 'ff_rs',
+          clockPosition:
+            type === 'jk_ff_std'
+              ? ('left' as const)
+              : type === 'jk_ff'
+                ? ('top' as const)
+                : defaults.ffDefaultClockPosition,
+          clockFallingEdge: defaults.ffDefaultClockFalling,
+          showPreset: defaults.ffDefaultPresetClear,
+          presetInverted: true,
+          showClear: defaults.ffDefaultPresetClear,
+          clearInverted: true,
+          showQBar: true,
+        }
+      : undefined;
+
+    const forceShowLabel =
+      isText || type === 'power_port' || type === 'osc_probe';
+
+    const newComp: CircuitComponent = {
+      id,
+      type,
+      x,
+      y,
+      rotation: 0,
+      label,
+      value,
+      showLabel: forceShowLabel ? true : !isNoLabelDefault && defaults.showInitialLabels,
+      showValue:
+        !isCustomIC && !isText && value.length > 0 && defaults.showInitialValues,
+      inputCount: MULTI_INPUT_GATE_TYPES.includes(type) ? 2 : undefined,
+      showCircle: TRANSISTOR_TYPES.includes(type)
+        ? defaults.transistorDefaultCircle
+        : undefined,
+      showPowerPins: type === 'opamp' ? false : undefined,
+      polarizedStyle: type === 'capacitor_polarized' ? 'standard' : undefined,
+      meterMode: type === 'voltmeter' || type === 'ammeter' ? 'none' : undefined,
+      ffConfig,
+      overline: isText ? false : undefined,
+      italic: isText ? true : undefined,
+      customICTemplateId,
+      customICData,
+      frameData,
+    };
+
+    set((s) => {
+      const nextComps = [...s.project.components, newComp];
+      return {
+        past: [...s.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(s.project)],
+        future: [],
+        project: withActivePageData(s.project, nextComps, s.project.wires),
+        selectedIds: [id],
+      };
+    });
+
+    return id;
+  },
+
+  placeGroupTemplate: (template, position) => {
+    const state = get();
+    const gridSize = state.project.settings.grid.gridSize;
+    const defaults = state.project.settings.defaults;
+    const ox = snapToGrid(position.x, gridSize);
+    const oy = snapToGrid(position.y, gridSize);
+
+    const idMap = new Map<string, string>();
+    const newComponents: CircuitComponent[] = template.components.map((orig) => {
+      const newId = generateId('cmp');
+      idMap.set(orig.id, newId);
+      const cloned = structuredClone(orig);
+      if (cloned.type === 'custom_ic' && cloned.customICData) {
+        cloned.customICData.showPinNumbers =
+          cloned.customICData.showPinNumbers ?? defaults.dipDefaultShowPinNumbers;
+      }
+      return {
+        ...cloned,
+        id: newId,
+        x: snapToGrid(orig.x + ox, gridSize),
+        y: snapToGrid(orig.y + oy, gridSize),
+      };
+    });
+
+    const newWires: Wire[] = template.wires.map((orig) => {
+      const cloned = structuredClone(orig);
+      return {
+        ...cloned,
+        id: generateId('wire'),
+        fromPin: cloned.fromPin
+          ? {
+              componentId:
+                idMap.get(cloned.fromPin.componentId) ?? cloned.fromPin.componentId,
+              pinId: cloned.fromPin.pinId,
+            }
+          : null,
+        toPin: cloned.toPin
+          ? {
+              componentId:
+                idMap.get(cloned.toPin.componentId) ?? cloned.toPin.componentId,
+              pinId: cloned.toPin.pinId,
+            }
+          : null,
+        fromPoint: {
+          x: snapToGrid(cloned.fromPoint.x + ox, gridSize),
+          y: snapToGrid(cloned.fromPoint.y + oy, gridSize),
+        },
+        toPoint: {
+          x: snapToGrid(cloned.toPoint.x + ox, gridSize),
+          y: snapToGrid(cloned.toPoint.y + oy, gridSize),
+        },
+        waypoints: cloned.waypoints.map((wp) => ({
+          x: snapToGrid(wp.x + ox, gridSize),
+          y: snapToGrid(wp.y + oy, gridSize),
+        })),
+      };
+    });
+
+    const mergedComponents = [...state.project.components, ...newComponents];
+    const syncedNewWires = syncWiresForComponents(newWires, mergedComponents);
+    const mergedWires = [...state.project.wires, ...syncedNewWires];
+
+    set((s) => ({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(s.project)],
+      future: [],
+      project: withActivePageData(s.project, mergedComponents, mergedWires),
+      selectedIds: [
+        ...newComponents.map((c) => c.id),
+        ...syncedNewWires.map((w) => w.id),
+      ],
+    }));
+  },
+
+  moveElementsByDelta: (ids, dx, dy) =>
+    set((state) => {
+      if ((dx === 0 && dy === 0) || ids.length === 0) return state;
+
+      const gridSize = state.project.settings.grid.gridSize;
+      const selectedSet = new Set(ids);
+      const movedComponentIds = new Set<string>();
+
+      // Snapshot wire polylines & endpoints BEFORE moving components (for axis & T-junction tracking)
+      const prevPolylines = new Map<string, Point[]>();
+      for (const w of state.project.wires) {
+        prevPolylines.set(w.id, getWirePolyline(w, state.project.components));
+      }
+
+      const nextComponents = state.project.components.map((c) => {
+        if (!selectedSet.has(c.id)) return c;
+        movedComponentIds.add(c.id);
+        return {
+          ...c,
+          x: c.x + dx,
+          y: c.y + dy,
+        };
+      });
+
+      const adjustAdjacentWaypoint = (
+        prevEnd: Point,
+        newEnd: Point,
+        wp: Point
+      ): Point => {
+        if (pointsEqual(prevEnd, wp, 1)) {
+          return { x: newEnd.x, y: newEnd.y };
+        }
+        // Horizontal segment connected to the moved pin -> keep horizontal by syncing Y
+        if (Math.abs(prevEnd.y - wp.y) <= 1 && Math.abs(prevEnd.x - wp.x) > 1) {
+          return { x: wp.x, y: newEnd.y };
+        }
+        // Vertical segment connected to the moved pin -> keep vertical by syncing X
+        if (Math.abs(prevEnd.x - wp.x) <= 1 && Math.abs(prevEnd.y - wp.y) > 1) {
+          return { x: newEnd.x, y: wp.y };
+        }
+        return wp;
+      };
+
+      const directlyMovedWireIds = new Set<string>();
+
+      const updatedWires = state.project.wires.map((wire) => {
+        // Auto-heal any unpinned endpoint that sits exactly on a moving component's pin before move
+        let effectiveFromPin = wire.fromPin ?? null;
+        let effectiveToPin = wire.toPin ?? null;
+        if (!effectiveFromPin) {
+          const hit = findNearestPin(state.project.components, wire.fromPoint, 2);
+          if (hit && movedComponentIds.has(hit.componentId)) {
+            effectiveFromPin = { componentId: hit.componentId, pinId: hit.pin.id };
+          }
+        }
+        if (!effectiveToPin) {
+          const hit = findNearestPin(state.project.components, wire.toPoint, 2);
+          if (hit && movedComponentIds.has(hit.componentId)) {
+            effectiveToPin = { componentId: hit.componentId, pinId: hit.pin.id };
+          }
+        }
+
+        const isWireSelected = selectedSet.has(wire.id);
+        const fromMoving = Boolean(
+          effectiveFromPin && movedComponentIds.has(effectiveFromPin.componentId)
+        );
+        const toMoving = Boolean(
+          effectiveToPin && movedComponentIds.has(effectiveToPin.componentId)
+        );
+
+        // Case 1: Wire itself is selected OR both endpoints move -> rigid translation
+        if (isWireSelected || (fromMoving && toMoving)) {
+          directlyMovedWireIds.add(wire.id);
+          return {
+            ...wire,
+            fromPin: effectiveFromPin,
+            toPin: effectiveToPin,
+            fromPoint: effectiveFromPin
+              ? wire.fromPoint
+              : { x: wire.fromPoint.x + dx, y: wire.fromPoint.y + dy },
+            toPoint: effectiveToPin
+              ? wire.toPoint
+              : { x: wire.toPoint.x + dx, y: wire.toPoint.y + dy },
+            waypoints: wire.waypoints.map((wp) => ({
+              x: wp.x + dx,
+              y: wp.y + dy,
+            })),
+          };
+        }
+
+        // Case 2: Only one endpoint is attached to a moving component
+        if (fromMoving || toMoving) {
+          directlyMovedWireIds.add(wire.id);
+          const nextWaypoints = wire.waypoints.map((wp) => ({ ...wp }));
+          const prevPoly = prevPolylines.get(wire.id) ?? [wire.fromPoint, wire.toPoint];
+          const prevFrom = prevPoly[0] ?? wire.fromPoint;
+          const prevTo = prevPoly[prevPoly.length - 1] ?? wire.toPoint;
+
+          if (fromMoving && effectiveFromPin) {
+            const newFrom =
+              resolvePinPosition(
+                nextComponents,
+                effectiveFromPin.componentId,
+                effectiveFromPin.pinId
+              ) ?? { x: prevFrom.x + dx, y: prevFrom.y + dy };
+
+            if (nextWaypoints.length > 0) {
+              nextWaypoints[0] = adjustAdjacentWaypoint(prevFrom, newFrom, nextWaypoints[0]);
+            } else if (
+              wire.directSegments &&
+              ((Math.abs(prevFrom.y - prevTo.y) <= 1 && Math.abs(newFrom.y - prevTo.y) > 1) ||
+                (Math.abs(prevFrom.x - prevTo.x) <= 1 && Math.abs(newFrom.x - prevTo.x) > 1))
+            ) {
+              // Keep previously axis-aligned 2-point wire orthogonal by introducing a clean step bend
+              const midX = snapToGrid((newFrom.x + prevTo.x) / 2, gridSize);
+              const midY = snapToGrid((newFrom.y + prevTo.y) / 2, gridSize);
+              if (Math.abs(prevFrom.y - prevTo.y) <= 1) {
+                nextWaypoints.push({ x: midX, y: newFrom.y }, { x: midX, y: prevTo.y });
+              } else {
+                nextWaypoints.push({ x: newFrom.x, y: midY }, { x: prevTo.x, y: midY });
+              }
+            }
+          }
+
+          if (toMoving && effectiveToPin) {
+            const newTo =
+              resolvePinPosition(
+                nextComponents,
+                effectiveToPin.componentId,
+                effectiveToPin.pinId
+              ) ?? { x: prevTo.x + dx, y: prevTo.y + dy };
+
+            if (nextWaypoints.length > 0) {
+              const lastIdx = nextWaypoints.length - 1;
+              nextWaypoints[lastIdx] = adjustAdjacentWaypoint(
+                prevTo,
+                newTo,
+                nextWaypoints[lastIdx]
+              );
+            } else if (
+              wire.directSegments &&
+              ((Math.abs(prevFrom.y - prevTo.y) <= 1 && Math.abs(prevFrom.y - newTo.y) > 1) ||
+                (Math.abs(prevFrom.x - prevTo.x) <= 1 && Math.abs(prevFrom.x - newTo.x) > 1))
+            ) {
+              const midX = snapToGrid((prevFrom.x + newTo.x) / 2, gridSize);
+              const midY = snapToGrid((prevFrom.y + newTo.y) / 2, gridSize);
+              if (Math.abs(prevFrom.y - prevTo.y) <= 1) {
+                nextWaypoints.push({ x: midX, y: prevFrom.y }, { x: midX, y: newTo.y });
+              } else {
+                nextWaypoints.push({ x: prevFrom.x, y: midY }, { x: newTo.x, y: midY });
+              }
+            }
+          }
+
+          return {
+            ...wire,
+            fromPin: effectiveFromPin,
+            toPin: effectiveToPin,
+            waypoints: nextWaypoints,
+          };
+        }
+
+        return wire;
+      });
+
+      const syncedWires = syncWiresForComponents(updatedWires, nextComponents);
+
+      // Case 3: T-junction child wires whose unpinned endpoint sat on a moved parent wire's segment
+      const nextPolylines = new Map<string, Point[]>();
+      for (const w of syncedWires) {
+        nextPolylines.set(w.id, getWirePolyline(w, nextComponents));
+      }
+
+      const findJunctionShift = (pt: Point, childWireId: string): Point | null => {
+        for (const parentId of directlyMovedWireIds) {
+          if (parentId === childWireId) continue;
+          const prevPts = prevPolylines.get(parentId);
+          const nextPts = nextPolylines.get(parentId);
+          if (!prevPts || !nextPts || prevPts.length < 2) continue;
+
+          for (let i = 0; i < prevPts.length - 1; i++) {
+            const a = prevPts[i];
+            const b = prevPts[i + 1];
+            if (!isPointOnSegment(pt, a, b, 2)) continue;
+
+            // Compute shift of the matching segment after move
+            if (i + 1 < nextPts.length) {
+              const na = nextPts[i];
+              const nb = nextPts[i + 1];
+              const isHoriz = Math.abs(a.y - b.y) <= 1 && Math.abs(na.y - nb.y) <= 1;
+              const isVert = Math.abs(a.x - b.x) <= 1 && Math.abs(na.x - nb.x) <= 1;
+              if (isHoriz) {
+                const segDy = na.y - a.y;
+                const segDx = na.x - a.x === nb.x - b.x ? na.x - a.x : 0;
+                if (segDx !== 0 || segDy !== 0) {
+                  return { x: pt.x + segDx, y: pt.y + segDy };
+                }
+              } else if (isVert) {
+                const segDx = na.x - a.x;
+                const segDy = na.y - a.y === nb.y - b.y ? na.y - a.y : 0;
+                if (segDx !== 0 || segDy !== 0) {
+                  return { x: pt.x + segDx, y: pt.y + segDy };
+                }
+              } else {
+                const segDx = na.x - a.x;
+                const segDy = na.y - a.y;
+                if (segDx !== 0 || segDy !== 0) {
+                  return { x: pt.x + segDx, y: pt.y + segDy };
+                }
+              }
+            }
+          }
+        }
+        return null;
+      };
+
+      const finalWires = syncedWires.map((wire) => {
+        if (directlyMovedWireIds.has(wire.id)) return wire;
+
+        let changed = false;
+        let nextFrom = wire.fromPoint;
+        let nextTo = wire.toPoint;
+        const nextWaypoints = wire.waypoints.map((wp) => ({ ...wp }));
+
+        if (!wire.fromPin) {
+          const shifted = findJunctionShift(wire.fromPoint, wire.id);
+          if (shifted) {
+            if (nextWaypoints.length > 0) {
+              nextWaypoints[0] = adjustAdjacentWaypoint(
+                wire.fromPoint,
+                shifted,
+                nextWaypoints[0]
+              );
+            }
+            nextFrom = shifted;
+            changed = true;
+          }
+        }
+
+        if (!wire.toPin) {
+          const shifted = findJunctionShift(wire.toPoint, wire.id);
+          if (shifted) {
+            if (nextWaypoints.length > 0) {
+              const lastIdx = nextWaypoints.length - 1;
+              nextWaypoints[lastIdx] = adjustAdjacentWaypoint(
+                wire.toPoint,
+                shifted,
+                nextWaypoints[lastIdx]
+              );
+            }
+            nextTo = shifted;
+            changed = true;
+          }
+        }
+
+        return changed
+          ? { ...wire, fromPoint: nextFrom, toPoint: nextTo, waypoints: nextWaypoints }
+          : wire;
+      });
+
+      return {
+        project: withActivePageData(state.project, nextComponents, finalWires),
+      };
+    }),
+
+  rotateComponent: (id) =>
+    set((state) => {
+      const target = state.project.components.find((c) => c.id === id);
+      if (!target || target.type === 'ic_frame') return state;
+
+      const nextComponents = state.project.components.map((c) =>
+        c.id === id ? { ...c, rotation: nextRotation(c.rotation) } : c
+      );
+      const nextWires = syncWiresForComponents(state.project.wires, nextComponents);
+
+      return {
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+        future: [],
+        project: withActivePageData(state.project, nextComponents, nextWires),
+      };
+    }),
+
+  rotateSelection: () =>
+    set((state) => {
+      const selectedSet = new Set(state.selectedIds);
+      const selectedComps = state.project.components.filter((c) =>
+        selectedSet.has(c.id)
+      );
+      if (selectedComps.length === 0) return state;
+
+      if (selectedComps.length === 1) {
+        const target = selectedComps[0];
+        if (target.type === 'ic_frame') return state;
+        const nextComponents = state.project.components.map((c) =>
+          c.id === target.id ? { ...c, rotation: nextRotation(c.rotation) } : c
+        );
+        const nextWires = syncWiresForComponents(state.project.wires, nextComponents);
+        return {
+          past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+          future: [],
+          project: withActivePageData(state.project, nextComponents, nextWires),
+        };
+      }
+
+      const gridSize = state.project.settings.grid.gridSize;
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+
+      for (const comp of selectedComps) {
+        const b = getComponentWorldBounds(comp);
+        if (b.minX < minX) minX = b.minX;
+        if (b.minY < minY) minY = b.minY;
+        if (b.maxX > maxX) maxX = b.maxX;
+        if (b.maxY > maxY) maxY = b.maxY;
+      }
+
+      const cx = snapToGrid((minX + maxX) / 2, gridSize);
+      const cy = snapToGrid((minY + maxY) / 2, gridSize);
+
+      const rotateAroundCenter = (pt: Point): Point => {
+        const rel = rotatePoint({ x: pt.x - cx, y: pt.y - cy }, 90);
+        return {
+          x: snapToGrid(cx + rel.x, gridSize),
+          y: snapToGrid(cy + rel.y, gridSize),
+        };
+      };
+
+      const selectedCompIds = new Set(selectedComps.map((c) => c.id));
+
+      const nextComponents = state.project.components.map((c) => {
+        if (!selectedCompIds.has(c.id)) return c;
+        if (c.type === 'ic_frame' && c.frameData) {
+          const p1 = rotateAroundCenter({ x: c.x, y: c.y });
+          const p2 = rotateAroundCenter({
+            x: c.x + c.frameData.width,
+            y: c.y + c.frameData.height,
+          });
+          return {
+            ...c,
+            x: Math.min(p1.x, p2.x),
+            y: Math.min(p1.y, p2.y),
+            frameData: {
+              ...c.frameData,
+              width: Math.abs(p2.x - p1.x),
+              height: Math.abs(p2.y - p1.y),
+            },
+          };
+        }
+        const nextPos = rotateAroundCenter({ x: c.x, y: c.y });
+        return {
+          ...c,
+          x: nextPos.x,
+          y: nextPos.y,
+          rotation: nextRotation(c.rotation),
+        };
+      });
+
+      const rotatedWires = state.project.wires.map((wire) => {
+        const isWireSelected = selectedSet.has(wire.id);
+        const bothEndsInGroup =
+          Boolean(wire.fromPin && selectedCompIds.has(wire.fromPin.componentId)) &&
+          Boolean(wire.toPin && selectedCompIds.has(wire.toPin.componentId));
+        if (!isWireSelected && !bothEndsInGroup) return wire;
+
+        return {
+          ...wire,
+          fromPoint: wire.fromPin ? wire.fromPoint : rotateAroundCenter(wire.fromPoint),
+          toPoint: wire.toPin ? wire.toPoint : rotateAroundCenter(wire.toPoint),
+          waypoints: wire.waypoints.map(rotateAroundCenter),
+        };
+      });
+
+      const nextWires = syncWiresForComponents(rotatedWires, nextComponents);
+
+      return {
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+        future: [],
+        project: withActivePageData(state.project, nextComponents, nextWires),
+      };
+    }),
+
+  updateComponent: (id, patch, recordHistory = true) =>
+    set((state) => {
+      const nextComponents = state.project.components.map((c) =>
+        c.id === id ? { ...c, ...patch } : c
+      );
+      const nextWires = syncWiresForComponents(state.project.wires, nextComponents);
+
+      return {
+        past: recordHistory
+          ? [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)]
+          : state.past,
+        future: recordHistory ? [] : state.future,
+        project: withActivePageData(state.project, nextComponents, nextWires),
+      };
+    }),
+
+  deleteSelection: () =>
+    set((state) => {
+      if (state.selectedIds.length === 0) return state;
+
+      const selectedSet = new Set(state.selectedIds);
+      const deletedCompIds = new Set(
+        state.project.components
+          .filter((c) => selectedSet.has(c.id))
+          .map((c) => c.id)
+      );
+
+      const nextComponents = state.project.components.filter(
+        (c) => !selectedSet.has(c.id)
+      );
+      const nextWires = state.project.wires.filter((w) => {
+        if (selectedSet.has(w.id)) return false;
+        if (w.fromPin && deletedCompIds.has(w.fromPin.componentId)) return false;
+        if (w.toPin && deletedCompIds.has(w.toPin.componentId)) return false;
+        return true;
+      });
+
+      if (
+        nextComponents.length === state.project.components.length &&
+        nextWires.length === state.project.wires.length
+      ) {
+        return { selectedIds: [] };
+      }
+
+      return {
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+        future: [],
+        project: withActivePageData(state.project, nextComponents, nextWires),
+        selectedIds: [],
+      };
+    }),
+
+  startWire: (fromPin, fromPoint) =>
+    set((state) => {
+      // Auto-attach fromPin if starting on an exact component pin coordinate
+      let resolvedPin = fromPin;
+      let resolvedPoint = fromPoint;
+      if (!resolvedPin) {
+        const pinHit = findNearestPin(state.project.components, fromPoint, 2);
+        if (pinHit) {
+          resolvedPin = { componentId: pinHit.componentId, pinId: pinHit.pin.id };
+          resolvedPoint = pinHit.point;
+        }
+      }
+      return {
+        activeWireDraft: {
+          fromPin: resolvedPin,
+          fromPoint: resolvedPoint,
+          waypoints: [],
+        },
+        placingType: null,
+        placingCustomICId: null,
+        placingInlineIC: null,
+        placingGroupTemplate: null,
+        selectedIds: [],
+      };
+    }),
+
+  addWireWaypoint: (point, forceDiagonal) =>
+    set((state) => {
+      if (!state.activeWireDraft) return state;
+      const gridSize = state.project.settings.grid.gridSize;
+      const snapped = {
+        x: snapToGrid(point.x, gridSize),
+        y: snapToGrid(point.y, gridSize),
+      };
+      const wps = state.activeWireDraft.waypoints;
+      const last = wps[wps.length - 1] ?? state.activeWireDraft.fromPoint;
+      if (pointsEqual(last, snapped)) return state;
+
+      const useDiagonal =
+        forceDiagonal !== undefined
+          ? forceDiagonal
+          : state.wireRoutingMode === 'diagonal';
+
+      // Alternate horizontal/vertical bend naturally if previous segment was horizontal
+      let preferHorizontal = true;
+      if (wps.length >= 1) {
+        const prev = wps.length >= 2 ? wps[wps.length - 2] : state.activeWireDraft.fromPoint;
+        if (Math.abs(prev.y - last.y) <= 0.5 && Math.abs(prev.x - last.x) > 0.5) {
+          preferHorizontal = false;
+        }
+      }
+
+      const added = computeDraftSegmentPoints(last, snapped, useDiagonal, preferHorizontal);
+      if (added.length === 0) return state;
+
+      return {
+        activeWireDraft: {
+          ...state.activeWireDraft,
+          waypoints: [...wps, ...added],
+        },
+      };
+    }),
+
+  finishWire: (toPin, toPoint, forceDiagonal) =>
+    set((state) => {
+      const draft = state.activeWireDraft;
+      if (!draft) return state;
+
+      // Auto-attach toPin if finishing on an exact component pin coordinate
+      let resolvedToPin = toPin;
+      let resolvedToPoint = toPoint;
+      if (!resolvedToPin) {
+        const pinHit = findNearestPin(state.project.components, toPoint, 2);
+        if (pinHit) {
+          resolvedToPin = { componentId: pinHit.componentId, pinId: pinHit.pin.id };
+          resolvedToPoint = pinHit.point;
+        }
+      }
+
+      const cleanedWaypoints = [...draft.waypoints];
+      while (
+        cleanedWaypoints.length > 0 &&
+        pointsEqual(cleanedWaypoints[cleanedWaypoints.length - 1], resolvedToPoint)
+      ) {
+        cleanedWaypoints.pop();
+      }
+
+      if (
+        cleanedWaypoints.length === 0 &&
+        pointsEqual(draft.fromPoint, resolvedToPoint)
+      ) {
+        return { activeWireDraft: null };
+      }
+
+      const useDiagonal =
+        forceDiagonal !== undefined
+          ? forceDiagonal
+          : state.wireRoutingMode === 'diagonal';
+
+      const last =
+        cleanedWaypoints[cleanedWaypoints.length - 1] ?? draft.fromPoint;
+
+      if (!useDiagonal) {
+        let preferHorizontal = true;
+        if (cleanedWaypoints.length >= 1) {
+          const prev =
+            cleanedWaypoints.length >= 2
+              ? cleanedWaypoints[cleanedWaypoints.length - 2]
+              : draft.fromPoint;
+          if (Math.abs(prev.y - last.y) <= 0.5 && Math.abs(prev.x - last.x) > 0.5) {
+            preferHorizontal = false;
+          }
+        }
+        const finalSeg = computeDraftSegmentPoints(
+          last,
+          resolvedToPoint,
+          false,
+          preferHorizontal
+        );
+        // Append only the orthogonal corner (not resolvedToPoint itself)
+        if (finalSeg.length === 2) {
+          cleanedWaypoints.push(finalSeg[0]);
+        }
+      }
+
+      const newWire: Wire = {
+        id: generateId('wire'),
+        fromPin: draft.fromPin,
+        toPin: resolvedToPin,
+        fromPoint: draft.fromPoint,
+        toPoint: resolvedToPoint,
+        waypoints: cleanedWaypoints,
+        directSegments: true,
+      };
+
+      const nextWires = [...state.project.wires, newWire];
+
+      return {
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+        future: [],
+        project: withActivePageData(state.project, state.project.components, nextWires),
+        activeWireDraft: null,
+        selectedIds: [newWire.id],
+      };
+    }),
+
+  cancelWire: () => set({ activeWireDraft: null }),
+
+  addCustomICTemplate: (template) =>
+    set((state) => ({
+      past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+      future: [],
+      project: {
+        ...state.project,
+        customICTemplates: [...state.project.customICTemplates, template],
+      },
+    })),
+
+  deleteCustomICTemplate: (id) =>
+    set((state) => ({
+      past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+      future: [],
+      project: {
+        ...state.project,
+        customICTemplates: state.project.customICTemplates.filter((t) => t.id !== id),
+      },
+    })),
+
+  saveSelectionAsMyIC: (name, description) => {
+    const state = get();
+    const gridSize = state.project.settings.grid.gridSize;
+    const selectedSet = new Set(state.selectedIds);
+    const comps = state.project.components.filter((c) => selectedSet.has(c.id));
+    const compIds = new Set(comps.map((c) => c.id));
+    const wires = state.project.wires.filter((w) => {
+      if (selectedSet.has(w.id)) return true;
+      const fromIn = Boolean(w.fromPin && compIds.has(w.fromPin.componentId));
+      const toIn = Boolean(w.toPin && compIds.has(w.toPin.componentId));
+      return fromIn && toIn;
+    });
+
+    if (comps.length === 0 && wires.length === 0) return null;
+
+    const primaryIC = comps.find((c) => c.type === 'custom_ic');
+    let anchorX = 0;
+    let anchorY = 0;
+    if (primaryIC) {
+      anchorX = primaryIC.x;
+      anchorY = primaryIC.y;
+    } else if (comps.length > 0) {
+      anchorX = snapToGrid(
+        comps.reduce((acc, c) => acc + c.x, 0) / comps.length,
+        gridSize
+      );
+      anchorY = snapToGrid(
+        comps.reduce((acc, c) => acc + c.y, 0) / comps.length,
+        gridSize
+      );
+    }
+
+    const normComps = comps.map((c) => ({
+      ...structuredClone(c),
+      x: c.x - anchorX,
+      y: c.y - anchorY,
+    }));
+
+    const normWires = wires.map((w) => ({
+      ...structuredClone(w),
+      fromPin:
+        w.fromPin && compIds.has(w.fromPin.componentId) ? w.fromPin : null,
+      toPin: w.toPin && compIds.has(w.toPin.componentId) ? w.toPin : null,
+      fromPoint: { x: w.fromPoint.x - anchorX, y: w.fromPoint.y - anchorY },
+      toPoint: { x: w.toPoint.x - anchorX, y: w.toPoint.y - anchorY },
+      waypoints: w.waypoints.map((wp) => ({
+        x: wp.x - anchorX,
+        y: wp.y - anchorY,
+      })),
+    }));
+
+    const tpl: MyICGroupTemplate = {
+      id: generateId('myic'),
+      name: name.trim() || 'マイIC',
+      description:
+        description?.trim() || `部品 ${normComps.length}個 / 配線 ${normWires.length}本`,
+      components: normComps,
+      wires: normWires,
+    };
+
+    const nextList = [...state.myICTemplates, tpl];
+    persistMyICs(nextList);
+    set({ myICTemplates: nextList });
+    return tpl;
+  },
+
+  renameMyICTemplate: (id, newName) =>
+    set((state) => {
+      const trimmed = newName.trim();
+      if (!trimmed) return state;
+      const nextList = state.myICTemplates.map((t) =>
+        t.id === id ? { ...t, name: trimmed } : t
+      );
+      persistMyICs(nextList);
+      return { myICTemplates: nextList };
+    }),
+
+  deleteMyICTemplate: (id) =>
+    set((state) => {
+      const nextList = state.myICTemplates.filter((t) => t.id !== id);
+      persistMyICs(nextList);
+      return { myICTemplates: nextList };
+    }),
+
+  importMyICTemplates: (templates) => {
+    const valid = templates.filter(
+      (t) =>
+        t &&
+        typeof t.name === 'string' &&
+        Array.isArray(t.components) &&
+        Array.isArray(t.wires)
+    );
+    if (valid.length === 0) return 0;
+
+    set((state) => {
+      const stamped = valid.map((t) => ({
+        ...structuredClone(t),
+        id: generateId('myic'),
+      }));
+      const nextList = [...state.myICTemplates, ...stamped];
+      persistMyICs(nextList);
+      return { myICTemplates: nextList };
+    });
+    return valid.length;
+  },
+
+  undo: () =>
+    set((state) => {
+      if (state.past.length === 0) return state;
+      const previous = state.past[state.past.length - 1];
+      const currentSnap = cloneSnapshot(state.project);
+      const activePage =
+        previous.pages.find((p) => p.id === previous.activePageId) ??
+        previous.pages[0];
+
+      return {
+        past: state.past.slice(0, -1),
+        future: [currentSnap, ...state.future.slice(0, MAX_HISTORY - 1)],
+        project: {
+          ...state.project,
+          pages: previous.pages,
+          activePageId: activePage.id,
+          components: activePage.components,
+          wires: activePage.wires,
+          customICTemplates: previous.customICTemplates,
+        },
+        selectedIds: [],
+        activeWireDraft: null,
+      };
+    }),
+
+  redo: () =>
+    set((state) => {
+      if (state.future.length === 0) return state;
+      const next = state.future[0];
+      const currentSnap = cloneSnapshot(state.project);
+      const activePage =
+        next.pages.find((p) => p.id === next.activePageId) ?? next.pages[0];
+
+      return {
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), currentSnap],
+        future: state.future.slice(1),
+        project: {
+          ...state.project,
+          pages: next.pages,
+          activePageId: activePage.id,
+          components: activePage.components,
+          wires: activePage.wires,
+          customICTemplates: next.customICTemplates,
+        },
+        selectedIds: [],
+        activeWireDraft: null,
+      };
+    }),
+
+  canUndo: () => get().past.length > 0,
+  canRedo: () => get().future.length > 0,
+
+  loadEditProject: (loadedProject, loadedMyICs) => {
+    persistMyICs(loadedMyICs);
+    persistDefaults(loadedProject.settings.defaults);
+    set((state) => ({
+      project: loadedProject,
+      myICTemplates: loadedMyICs,
+      past: [],
+      future: [],
+      selectedIds: [],
+      activeWireDraft: null,
+      placingType: null,
+      placingCustomICId: null,
+      placingInlineIC: null,
+      placingGroupTemplate: null,
+      viewportSyncNonce: state.viewportSyncNonce + 1,
+    }));
+  },
+
+  clearCanvas: () =>
+    set((state) => ({
+      past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+      future: [],
+      project: withActivePageData(state.project, [], []),
+      selectedIds: [],
+      activeWireDraft: null,
+    })),
+
+  showToast: (message, type = 'success') => {
+    const id = Date.now();
+    set({ toast: { id, message, type } });
+    window.setTimeout(() => {
+      if (get().toast?.id === id) {
+        set({ toast: null });
+      }
+    }, 3200);
+  },
+
+  clearToast: () => set({ toast: null }),
+}));
+
+// Debounced automatic backup to localStorage so reloading never loses work
+let autoSaveTimer: number | null = null;
+useCircuitStore.subscribe((state, prevState) => {
+  if (
+    state.project !== prevState.project ||
+    state.myICTemplates !== prevState.myICTemplates
+  ) {
+    if (autoSaveTimer !== null) {
+      window.clearTimeout(autoSaveTimer);
+    }
+    autoSaveTimer = window.setTimeout(() => {
+      saveAutoBackup(state.project, state.myICTemplates);
+    }, 300);
+  }
+});
