@@ -243,6 +243,8 @@ export interface TimingSignal {
   /** Signal label (supports ~Q overline & Q_0 subscript via FormattedSvgText) */
   name: string;
   values: TimingLevel[];
+  /** Step boundary indices (0..stepCount) where a glitch/hazard spike pulse is rendered */
+  hazards?: number[];
 }
 
 export interface TimingChartData {
@@ -259,8 +261,8 @@ export interface TimingChartData {
   showGridInExport?: boolean;
 }
 
-/** Truth table cell value types (supports bits, hyphen '-', don't-care 'X', and symbolic FF formulas like 'Q_t', '~Q_t') */
-export type TruthTableInputBit = '0' | '1';
+/** Truth table cell value types (supports bits, pulse labels like '↓ 1', '1→0', '-', 'X', and symbolic FF formulas) */
+export type TruthTableInputBit = '0' | '1' | (string & {});
 export type TruthTableOutputVal =
   | '0'
   | '1'

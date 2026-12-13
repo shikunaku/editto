@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Plus, SlidersHorizontal, Table2, Trash2 } from 'lucide-react';
+import { ListOrdered, Plus, SlidersHorizontal, Table2, Trash2 } from 'lucide-react';
 import {
   DEFAULT_STROKE_WIDTH,
   THIN_STROKE_WIDTH,
@@ -32,7 +32,65 @@ const OUTPUT_CYCLE_ORDER: TruthTableOutputVal[] = [
   'X',
 ];
 
-const TEXT_PRESETS = ['保持', '反転', 'セット', 'リセット', '不定'] as const;
+const TEXT_PRESETS = ['1→0', '0→1', '保持', '反転', 'セット', 'リセット', '不定'] as const;
+
+type CounterPresetKind =
+  | 'mod4_up'
+  | 'mod4_down'
+  | 'mod10_up'
+  | 'mod10_down'
+  | 'mod16_up'
+  | 'mod16_down';
+
+function buildCounterTransitionTable(
+  kind: CounterPresetKind,
+  currentStyle: TruthTableData['style']
+): TruthTableData {
+  const isMod4 = kind === 'mod4_up' || kind === 'mod4_down';
+  const isMod10 = kind === 'mod10_up' || kind === 'mod10_down';
+  const isDown = kind.endsWith('_down');
+  const mod = isMod4 ? 4 : isMod10 ? 10 : 16;
+  const bits = isMod4 ? 2 : 4;
+  const outputs = bits === 2 ? ['Q_1', 'Q_0'] : ['Q_3', 'Q_2', 'Q_1', 'Q_0'];
+
+  const toBitArray = (n: number): TruthTableOutputVal[] =>
+    Array.from({ length: bits }, (_, b) =>
+      ((n >> (bits - 1 - b)) & 1) === 1 ? '1' : '0'
+    );
+
+  const rows: TruthTableData['rows'] = [
+    {
+      inputValues: ['初期状態'],
+      outputValues: toBitArray(0),
+    },
+  ];
+
+  for (let pulse = 1; pulse <= mod; pulse++) {
+    const label = `↓ ${pulse}`;
+    if (kind === 'mod10_up' && pulse === 10) {
+      // Asynchronous BCD reset transition: 1010 -> 0000
+      rows.push({
+        inputValues: [label],
+        outputValues: ['1→0', '0', '1→0', '0'],
+      });
+    } else {
+      const value = isDown
+        ? (mod - (pulse % mod)) % mod
+        : pulse % mod;
+      rows.push({
+        inputValues: [label],
+        outputValues: toBitArray(value),
+      });
+    }
+  }
+
+  return {
+    inputs: ['Cp'],
+    outputs,
+    rows,
+    style: currentStyle,
+  };
+}
 
 function nextOutputCellValue(current: TruthTableOutputVal): TruthTableOutputVal {
   const idx = OUTPUT_CYCLE_ORDER.indexOf(current);
@@ -73,16 +131,19 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
     activePage?.truthTable ?? createDefaultTruthTableData();
 
   const [focusedCell, setFocusedCell] = useState<{
+    section: 'input' | 'output';
     rowIdx: number;
     colIdx: number;
   } | null>(null);
   const [editingCell, setEditingCell] = useState<{
+    section: 'input' | 'output';
     rowIdx: number;
     colIdx: number;
     originalValue: string;
   } | null>(null);
   const [editingDraft, setEditingDraft] = useState('');
   const lastToggleRef = useRef<{
+    section: 'input' | 'output';
     rowIdx: number;
     colIdx: number;
     originalValue: string;
@@ -106,16 +167,17 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
         return;
       }
 
-      const { rowIdx, colIdx } = focusedCell;
+      const { section, rowIdx, colIdx } = focusedCell;
       const key = e.key.toUpperCase();
 
       if (
-        key === '0' ||
-        key === '1' ||
-        e.key === '-' ||
-        key === 'X' ||
-        key === 'Z' ||
-        key === 'Q'
+        section === 'output' &&
+        (key === '0' ||
+          key === '1' ||
+          e.key === '-' ||
+          key === 'X' ||
+          key === 'Z' ||
+          key === 'Q')
       ) {
         e.preventDefault();
         const nextVal: TruthTableOutputVal =
@@ -132,7 +194,7 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
         );
         updateActiveTruthTable({ ...tableData, rows: nextRows });
         if (rowIdx + 1 < tableData.rows.length) {
-          setFocusedCell({ rowIdx: rowIdx + 1, colIdx });
+          setFocusedCell({ section, rowIdx: rowIdx + 1, colIdx });
         }
         return;
       }
@@ -140,21 +202,47 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         setFocusedCell({
+          section,
           rowIdx: Math.min(tableData.rows.length - 1, rowIdx + 1),
           colIdx,
         });
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        setFocusedCell({ rowIdx: Math.max(0, rowIdx - 1), colIdx });
+        setFocusedCell({ section, rowIdx: Math.max(0, rowIdx - 1), colIdx });
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        setFocusedCell({
-          rowIdx,
-          colIdx: Math.min(tableData.outputs.length - 1, colIdx + 1),
-        });
+        if (section === 'input') {
+          if (colIdx + 1 < tableData.inputs.length) {
+            setFocusedCell({ section: 'input', rowIdx, colIdx: colIdx + 1 });
+          } else {
+            setFocusedCell({ section: 'output', rowIdx, colIdx: 0 });
+          }
+        } else {
+          setFocusedCell({
+            section: 'output',
+            rowIdx,
+            colIdx: Math.min(tableData.outputs.length - 1, colIdx + 1),
+          });
+        }
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setFocusedCell({ rowIdx, colIdx: Math.max(0, colIdx - 1) });
+        if (section === 'output') {
+          if (colIdx > 0) {
+            setFocusedCell({ section: 'output', rowIdx, colIdx: colIdx - 1 });
+          } else {
+            setFocusedCell({
+              section: 'input',
+              rowIdx,
+              colIdx: tableData.inputs.length - 1,
+            });
+          }
+        } else {
+          setFocusedCell({
+            section: 'input',
+            rowIdx,
+            colIdx: Math.max(0, colIdx - 1),
+          });
+        }
       } else if (e.key === 'Escape') {
         setFocusedCell(null);
       }
@@ -164,32 +252,54 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [focusedCell, tableData, updateActiveTruthTable]);
 
-  const updateOutputCell = (rowIdx: number, colIdx: number, val: string) => {
-    const nextRows = tableData.rows.map((r, rIdx) =>
-      rIdx === rowIdx
-        ? {
-            ...r,
-            outputValues: r.outputValues.map((v, cIdx) =>
-              cIdx === colIdx ? val : v
-            ),
-          }
-        : r
-    );
+  const getCellValue = (
+    section: 'input' | 'output',
+    rowIdx: number,
+    colIdx: number
+  ): string => {
+    const row = tableData.rows[rowIdx];
+    if (!row) return '';
+    return section === 'input'
+      ? (row.inputValues[colIdx] ?? '')
+      : (row.outputValues[colIdx] ?? '');
+  };
+
+  const updateCell = (
+    section: 'input' | 'output',
+    rowIdx: number,
+    colIdx: number,
+    val: string
+  ) => {
+    const nextRows = tableData.rows.map((r, rIdx) => {
+      if (rIdx !== rowIdx) return r;
+      if (section === 'input') {
+        return {
+          ...r,
+          inputValues: r.inputValues.map((v, cIdx) => (cIdx === colIdx ? val : v)),
+        };
+      }
+      return {
+        ...r,
+        outputValues: r.outputValues.map((v, cIdx) => (cIdx === colIdx ? val : v)),
+      };
+    });
     updateActiveTruthTable({ ...tableData, rows: nextRows });
   };
 
   const handleToggleOutputCell = (rowIdx: number, colIdx: number) => {
-    setFocusedCell({ rowIdx, colIdx });
-    const current = tableData.rows[rowIdx]?.outputValues[colIdx] ?? '';
+    setFocusedCell({ section: 'output', rowIdx, colIdx });
+    const current = getCellValue('output', rowIdx, colIdx);
     const now = Date.now();
     // Remember pre-toggle value so a fast double-click opens inline edit with the original value
     if (
       !lastToggleRef.current ||
+      lastToggleRef.current.section !== 'output' ||
       lastToggleRef.current.rowIdx !== rowIdx ||
       lastToggleRef.current.colIdx !== colIdx ||
       now - lastToggleRef.current.time > 450
     ) {
       lastToggleRef.current = {
+        section: 'output',
         rowIdx,
         colIdx,
         originalValue: current,
@@ -197,45 +307,51 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
       };
     }
 
-    // If the cell already holds custom text (e.g. 保持 / リセット), just select it without overwriting
+    // If the cell already holds custom text (e.g. 保持 / 1→0), just select it without overwriting
     if (!OUTPUT_CYCLE_ORDER.includes(current)) {
       return;
     }
 
-    updateOutputCell(rowIdx, colIdx, nextOutputCellValue(current));
+    updateCell('output', rowIdx, colIdx, nextOutputCellValue(current));
   };
 
-  const handleStartInlineEdit = (rowIdx: number, colIdx: number) => {
+  const handleStartInlineEdit = (
+    section: 'input' | 'output',
+    rowIdx: number,
+    colIdx: number
+  ) => {
     const now = Date.now();
-    let initialVal = tableData.rows[rowIdx]?.outputValues[colIdx] ?? '';
+    let initialVal = getCellValue(section, rowIdx, colIdx);
     if (
       lastToggleRef.current &&
+      lastToggleRef.current.section === section &&
       lastToggleRef.current.rowIdx === rowIdx &&
       lastToggleRef.current.colIdx === colIdx &&
       now - lastToggleRef.current.time <= 450
     ) {
       initialVal = lastToggleRef.current.originalValue;
-      updateOutputCell(rowIdx, colIdx, initialVal);
+      updateCell(section, rowIdx, colIdx, initialVal);
       lastToggleRef.current = null;
     }
-    setFocusedCell({ rowIdx, colIdx });
-    setEditingCell({ rowIdx, colIdx, originalValue: initialVal });
+    setFocusedCell({ section, rowIdx, colIdx });
+    setEditingCell({ section, rowIdx, colIdx, originalValue: initialVal });
     setEditingDraft(initialVal);
   };
 
   const handleCommitInlineEdit = (moveDown = false) => {
     if (!editingCell) return;
-    const { rowIdx, colIdx } = editingCell;
-    updateOutputCell(rowIdx, colIdx, editingDraft);
+    const { section, rowIdx, colIdx } = editingCell;
+    updateCell(section, rowIdx, colIdx, editingDraft);
     setEditingCell(null);
     if (moveDown && rowIdx + 1 < tableData.rows.length) {
-      setFocusedCell({ rowIdx: rowIdx + 1, colIdx });
+      setFocusedCell({ section, rowIdx: rowIdx + 1, colIdx });
     }
   };
 
   const handleCancelInlineEdit = () => {
     if (!editingCell) return;
-    updateOutputCell(
+    updateCell(
+      editingCell.section,
       editingCell.rowIdx,
       editingCell.colIdx,
       editingCell.originalValue
@@ -245,7 +361,13 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
 
   const handleSetFocusedCellValue = (val: string) => {
     if (!focusedCell) return;
-    updateOutputCell(focusedCell.rowIdx, focusedCell.colIdx, val);
+    updateCell(focusedCell.section, focusedCell.rowIdx, focusedCell.colIdx, val);
+  };
+
+  const handleApplyCounterPreset = (kind: CounterPresetKind) => {
+    setFocusedCell(null);
+    setEditingCell(null);
+    updateActiveTruthTable(buildCounterTransitionTable(kind, tableData.style));
   };
 
   const handleAddInput = () => {
@@ -322,11 +444,11 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
 
   const colWidths: number[] = [];
   for (let i = 0; i < numIn; i++) {
-    const units = Math.max(
-      estimateTextUnits(tableData.inputs[i] || `I_${i + 1}`),
-      1.5
-    );
-    colWidths.push(Math.max(minColW, Math.ceil(fontSizePx * (units + 1.4))));
+    let maxUnits = estimateTextUnits(tableData.inputs[i] || `I_${i + 1}`);
+    for (const row of tableData.rows) {
+      maxUnits = Math.max(maxUnits, estimateTextUnits(row.inputValues[i] ?? ''));
+    }
+    colWidths.push(Math.max(minColW, Math.ceil(fontSizePx * (maxUnits + 1.5))));
   }
   for (let j = 0; j < numOut; j++) {
     let maxUnits = estimateTextUnits(tableData.outputs[j] || `Y_${j + 1}`);
@@ -569,20 +691,91 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
 
                   return (
                     <g key={`row_${rIdx}`}>
-                      {/* Input Bits */}
-                      {row.inputValues.map((bit, cIdx) => (
-                        <text
-                          key={`in_${rIdx}_${cIdx}`}
-                          x={colOffsets[cIdx] + colWidths[cIdx] / 2}
-                          y={textY}
-                          textAnchor="middle"
-                          fill="#000000"
-                          fontFamily={fontFamily}
-                          fontSize={fontSizePx}
-                        >
-                          {bit}
-                        </text>
-                      ))}
+                      {/* Input Bits / Pulse Labels (all cells double-click editable) */}
+                      {row.inputValues.map((bit, cIdx) => {
+                        const cellX = colOffsets[cIdx];
+                        const cellW = colWidths[cIdx];
+                        const isFocused =
+                          focusedCell?.section === 'input' &&
+                          focusedCell?.rowIdx === rIdx &&
+                          focusedCell?.colIdx === cIdx;
+                        const isEditing =
+                          editingCell?.section === 'input' &&
+                          editingCell?.rowIdx === rIdx &&
+                          editingCell?.colIdx === cIdx;
+                        return (
+                          <g key={`in_${rIdx}_${cIdx}`}>
+                            <rect
+                              x={cellX + 1.5}
+                              y={rowTop + 1}
+                              width={Math.max(4, cellW - 3)}
+                              height={rowH - 2}
+                              fill={
+                                isFocused
+                                  ? 'rgba(59, 130, 246, 0.14)'
+                                  : 'transparent'
+                              }
+                              stroke={isFocused ? '#2563eb' : 'none'}
+                              strokeWidth={isFocused ? 1.5 : 0}
+                              data-export-ignore="true"
+                              style={{ cursor: 'pointer' }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setFocusedCell({
+                                  section: 'input',
+                                  rowIdx: rIdx,
+                                  colIdx: cIdx,
+                                });
+                              }}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                handleStartInlineEdit('input', rIdx, cIdx);
+                              }}
+                            />
+                            {isEditing ? (
+                              <foreignObject
+                                x={cellX + 2}
+                                y={rowTop + 2}
+                                width={Math.max(36, cellW - 4)}
+                                height={Math.max(20, rowH - 4)}
+                                data-export-ignore="true"
+                              >
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={editingDraft}
+                                  onFocus={(e) => e.currentTarget.select()}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => setEditingDraft(e.target.value)}
+                                  onBlur={() => handleCommitInlineEdit(false)}
+                                  onKeyDown={(e) => {
+                                    e.stopPropagation();
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      handleCommitInlineEdit(true);
+                                    } else if (e.key === 'Escape') {
+                                      e.preventDefault();
+                                      handleCancelInlineEdit();
+                                    }
+                                  }}
+                                  className="w-full h-full px-1 text-center text-xs bg-white text-slate-900 border border-blue-500 rounded-xs outline-none shadow-xs"
+                                />
+                              </foreignObject>
+                            ) : (
+                              <g pointerEvents="none">
+                                <FormattedSvgText
+                                  text={bit}
+                                  x={cellX + cellW / 2}
+                                  y={textY}
+                                  textAnchor="middle"
+                                  fontFamily={fontFamily}
+                                  fontSizePx={fontSizePx}
+                                />
+                              </g>
+                            )}
+                          </g>
+                        );
+                      })}
 
                       {/* Output Values (clickable & double-click inline editable cells) */}
                       {row.outputValues.map((val, cIdx) => {
@@ -590,9 +783,11 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
                         const cellX = colOffsets[absCol];
                         const cellW = colWidths[absCol];
                         const isFocused =
+                          focusedCell?.section === 'output' &&
                           focusedCell?.rowIdx === rIdx &&
                           focusedCell?.colIdx === cIdx;
                         const isEditing =
+                          editingCell?.section === 'output' &&
                           editingCell?.rowIdx === rIdx &&
                           editingCell?.colIdx === cIdx;
                         return (
@@ -618,7 +813,7 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
                               }}
                               onDoubleClick={(e) => {
                                 e.stopPropagation();
-                                handleStartInlineEdit(rIdx, cIdx);
+                                handleStartInlineEdit('output', rIdx, cIdx);
                               }}
                             />
                             {isEditing ? (
@@ -686,21 +881,21 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
-          {/* Focused Output Cell Direct Editor */}
+          {/* Focused Cell Direct Editor (works for both input & output cells) */}
           {focusedCell && (
             <div className="bg-blue-50/70 border border-blue-200 rounded-lg p-3 space-y-1.5">
               <span className="font-semibold text-blue-900 block text-[11px]">
-                選択中の出力セル（行 {focusedCell.rowIdx + 1}）
+                選択中のセル（行 {focusedCell.rowIdx + 1}）
               </span>
               <input
                 type="text"
-                value={
-                  tableData.rows[focusedCell.rowIdx]?.outputValues[
-                    focusedCell.colIdx
-                  ] ?? ''
-                }
+                value={getCellValue(
+                  focusedCell.section,
+                  focusedCell.rowIdx,
+                  focusedCell.colIdx
+                )}
                 onChange={(e) => handleSetFocusedCellValue(e.target.value)}
-                placeholder="例: 0, 1, Q_t, 保持, リセット"
+                placeholder="例: 0, 1, 1→0, Q_t, 保持"
                 className="w-full px-2 py-1 text-xs bg-white border border-blue-300 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-500"
               />
               <div className="flex flex-wrap gap-1 pt-0.5">
@@ -729,6 +924,36 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
               </div>
             </div>
           )}
+
+          {/* Counter State Transition Table Presets */}
+          <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">
+            <span className="font-semibold text-slate-700 flex items-center gap-1.5">
+              <ListOrdered className="w-3.5 h-3.5 text-indigo-600" />
+              カウンタ状態遷移表を生成
+            </span>
+            <div className="grid grid-cols-2 gap-1.5">
+              {([
+                { kind: 'mod4_up', label: '4進アップ' },
+                { kind: 'mod4_down', label: '4進ダウン' },
+                { kind: 'mod10_up', label: '10進アップ' },
+                { kind: 'mod10_down', label: '10進ダウン' },
+                { kind: 'mod16_up', label: '16進アップ' },
+                { kind: 'mod16_down', label: '16進ダウン' },
+              ] as const).map((preset) => (
+                <button
+                  key={preset.kind}
+                  type="button"
+                  onClick={() => handleApplyCounterPreset(preset.kind)}
+                  className="py-1.5 px-2 text-[11px] font-medium rounded-md border border-indigo-200 bg-indigo-50/60 hover:bg-indigo-100 text-indigo-900 transition-colors"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+            <p className="text-[10px] text-slate-400">
+              Cp 列に <code>初期状態, ↓ 1…</code>、出力列に <code>Q_3〜Q_0</code>（10進リセット行は <code>1→0</code>）を自動生成します。
+            </p>
+          </div>
 
           {/* Input Variables */}
           <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">

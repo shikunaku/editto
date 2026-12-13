@@ -1,7 +1,6 @@
 import React, { useRef } from 'react';
 import {
   ClipboardCopy,
-  Cpu,
   Download,
   FolderOpen,
   Grid,
@@ -17,6 +16,7 @@ import {
   Undo2,
 } from 'lucide-react';
 import { useCircuitStore } from '../../store/useCircuitStore';
+import { BrandLogo } from './BrandLogo';
 
 interface HeaderToolbarProps {
   onCopyForWord: () => void;
@@ -85,9 +85,7 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
         )}
 
         <div className="flex items-center gap-2 shrink-0">
-          <div className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow-xs">
-            <Cpu className="w-4.5 h-4.5" />
-          </div>
+          <BrandLogo size={28} className="shrink-0 shadow-xs rounded-md" />
           <div className="leading-tight">
             <div className="flex items-center gap-1.5">
               <h1 className="text-sm font-bold text-slate-900 tracking-tight">
@@ -281,7 +279,7 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
           type="button"
           onClick={() => setAboutModalOpen(true)}
           className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-blue-600 transition-colors"
-          title="アプリ情報・オープンソースライセンス"
+          title="使い方ガイド・アプリ情報・ライセンス"
         >
           <Info className="w-4 h-4" />
         </button>

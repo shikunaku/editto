@@ -78,6 +78,28 @@ export type WireRoutingMode = 'orthogonal' | 'diagonal';
 const MAX_HISTORY = 100;
 const MY_IC_STORAGE_KEY = 'editto_my_ic_templates_v1';
 const DEFAULTS_STORAGE_KEY = 'editto_default_placement_v1';
+const FAVORITES_STORAGE_KEY = 'editto_favorite_items';
+
+function loadSavedFavorites(): string[] {
+  try {
+    const raw = window.localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistFavorites(favorites: string[]): void {
+  try {
+    window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function loadSavedMyICs(): MyICGroupTemplate[] {
   try {
@@ -204,6 +226,10 @@ interface CircuitStoreState {
 
   // Saved composite "My IC" templates (persisted in localStorage & .edit files)
   myICTemplates: MyICGroupTemplate[];
+
+  // Pinned favorite palette items (persisted in localStorage)
+  favoriteItems: string[];
+  toggleFavoriteItem: (key: string) => void;
 
   // Cross-page internal clipboard
   clipboard: InternalClipboard | null;
@@ -360,7 +386,18 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
   past: [],
   future: [],
   myICTemplates: initial.myICTemplates,
+  favoriteItems: loadSavedFavorites(),
   clipboard: null,
+
+  toggleFavoriteItem: (key) =>
+    set((state) => {
+      const exists = state.favoriteItems.includes(key);
+      const next = exists
+        ? state.favoriteItems.filter((k) => k !== key)
+        : [...state.favoriteItems, key];
+      persistFavorites(next);
+      return { favoriteItems: next };
+    }),
 
   activeTool: 'select',
   wireRoutingMode: 'orthogonal',

@@ -347,7 +347,153 @@ const group74LS76Internal: MyICGroupTemplate = {
   wires: [],
 };
 
-// 4. NE555 (Timer IC, 8-pin DIP)
+// 4. 74LS540 (Octal Inverting Buffer/Line Driver, 20-pin DIP)
+const tpl74LS540BlackBox = makeDipTemplate(
+  'preset_74ls540_bb',
+  '74LS540',
+  [
+    { number: '1', name: '~OE1' },
+    { number: '2', name: 'A1' },
+    { number: '3', name: 'A2' },
+    { number: '4', name: 'A3' },
+    { number: '5', name: 'A4' },
+    { number: '6', name: 'A5' },
+    { number: '7', name: 'A6' },
+    { number: '8', name: 'A7' },
+    { number: '9', name: 'A8' },
+    { number: '10', name: 'GND' },
+  ],
+  [
+    { number: '20', name: '~OE2' },
+    { number: '19', name: 'Y1' },
+    { number: '18', name: 'Y2' },
+    { number: '17', name: 'Y3' },
+    { number: '16', name: 'Y4' },
+    { number: '15', name: 'Y5' },
+    { number: '14', name: 'Y6' },
+    { number: '13', name: 'Y7' },
+    { number: '12', name: 'Y8' },
+    { number: '11', name: 'VCC' },
+  ],
+  140,
+  440,
+  40
+);
+
+const tpl74LS540Frame = makeDipTemplate(
+  'preset_74ls540_frame',
+  '74LS540',
+  Array.from({ length: 10 }, (_, i) => ({ number: String(i + 1), name: '' })),
+  Array.from({ length: 10 }, (_, i) => ({ number: String(20 - i), name: '' })),
+  160,
+  440,
+  40
+);
+
+const ls540GateYs = [-140, -100, -60, -20, 20, 60, 100, 140] as const;
+
+const group74LS540Internal: MyICGroupTemplate = {
+  id: 'preset_74ls540_internal',
+  name: '74LS540 (内部バッファ×8)',
+  description: '8bit反転バッファ・20ピンDIP（シュミットNOT×8＋負論理ANDイネーブル配置済）',
+  components: [
+    {
+      id: 'ic_pkg',
+      type: 'custom_ic',
+      x: 0,
+      y: 0,
+      rotation: 0,
+      label: 'IC',
+      value: '74LS540',
+      showLabel: false,
+      showValue: true,
+      customICData: tpl74LS540Frame,
+    },
+    // Active-low enable AND gate connected to Pin 1 (~OE1) & Pin 20 (~OE2)
+    {
+      id: 'en_and',
+      type: 'logic_neg_and',
+      x: 0,
+      y: -180,
+      rotation: 90,
+      scale: 0.5,
+      label: '',
+      value: '',
+      showLabel: false,
+      showValue: false,
+      inputCount: 2,
+    },
+    // 8 Schmitt-trigger inverting buffers for A1..A8 -> Y1..Y8
+    ...ls540GateYs.map(
+      (y, idx): CircuitComponent => ({
+        id: `inv_${idx + 1}`,
+        type: 'logic_schmitt_not',
+        x: 0,
+        y,
+        rotation: 0,
+        scale: 0.5,
+        label: '',
+        value: '',
+        showLabel: false,
+        showValue: false,
+      })
+    ),
+  ],
+  wires: [
+    // Pin 1 (~OE1) -> en_and in2
+    {
+      id: 'w_oe1',
+      fromPin: { componentId: 'ic_pkg', pinId: 'L_1_in' },
+      toPin: { componentId: 'en_and', pinId: 'in2' },
+      fromPoint: { x: -80, y: -180 },
+      toPoint: { x: -10, y: -210 },
+      waypoints: [
+        { x: -80, y: -210 },
+      ],
+    },
+    // Pin 20 (~OE2) -> en_and in1
+    {
+      id: 'w_oe2',
+      fromPin: { componentId: 'ic_pkg', pinId: 'R_1_in' },
+      toPin: { componentId: 'en_and', pinId: 'in1' },
+      fromPoint: { x: 80, y: -180 },
+      toPoint: { x: 10, y: -210 },
+      waypoints: [
+        { x: 80, y: -210 },
+      ],
+    },
+    // Common 3-state enable bus from en_and output down across the 8 buffers
+    {
+      id: 'w_en_bus',
+      fromPin: { componentId: 'en_and', pinId: 'out' },
+      toPin: null,
+      fromPoint: { x: 0, y: -150 },
+      toPoint: { x: 0, y: 140 },
+      waypoints: [],
+    },
+    // A1..A8 (Pins 2..9) -> inv_1..inv_8 inputs, and inv_1..inv_8 outputs -> Y1..Y8 (Pins 19..12)
+    ...ls540GateYs.flatMap((y, idx) => [
+      {
+        id: `w_in_${idx + 1}`,
+        fromPin: { componentId: 'ic_pkg', pinId: `L_${idx + 2}_in` },
+        toPin: { componentId: `inv_${idx + 1}`, pinId: 'in1' },
+        fromPoint: { x: -80, y },
+        toPoint: { x: -30, y },
+        waypoints: [],
+      },
+      {
+        id: `w_out_${idx + 1}`,
+        fromPin: { componentId: `inv_${idx + 1}`, pinId: 'out' },
+        toPin: { componentId: 'ic_pkg', pinId: `R_${idx + 2}_in` },
+        fromPoint: { x: 30, y },
+        toPoint: { x: 80, y },
+        waypoints: [],
+      },
+    ]),
+  ],
+};
+
+// 5. NE555 (Timer IC, 8-pin DIP)
 const tplNE555 = makeDipTemplate(
   'preset_ne555',
   'NE555',
@@ -411,6 +557,20 @@ export const PRESET_ICS: PresetICEntry[] = [
     subtitle: '14ピンDIP・ピン名付',
     kind: 'custom_ic',
     icTemplate: tpl74HC04BlackBox,
+  },
+  {
+    id: 'preset_74ls540_int',
+    name: '74LS540 (内部回路)',
+    subtitle: '8bit反転バッファ・20ピンDIP',
+    kind: 'group',
+    groupTemplate: group74LS540Internal,
+  },
+  {
+    id: 'preset_74ls540_box',
+    name: '74LS540 (DIP枠)',
+    subtitle: '20ピンDIP・ピン名付',
+    kind: 'custom_ic',
+    icTemplate: tpl74LS540BlackBox,
   },
   {
     id: 'preset_ne555',

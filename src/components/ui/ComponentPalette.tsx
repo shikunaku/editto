@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   ChevronDown,
@@ -8,8 +8,11 @@ import {
   Package,
   Pencil,
   Plus,
+  Search,
+  Star,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import { PRESET_ICS, type PresetICEntry } from '../../constants/presetICs';
 import { useCircuitStore } from '../../store/useCircuitStore';
@@ -20,6 +23,7 @@ import {
   type ComponentType,
   type CustomICTemplate,
   type MyICGroupTemplate,
+  type PaletteItemMeta,
 } from '../../types/circuit';
 import { createEmptyDIPTemplate } from '../../utils/geometry';
 import { SymbolRenderer } from '../symbols/SymbolRenderer';
@@ -34,6 +38,72 @@ const CATEGORY_META: Array<{ id: ComponentCategory; label: string }> = [
   { id: 'ic', label: 'IC・内部回路' },
   { id: 'annotation', label: 'テキスト・注記' },
 ];
+
+/** Search keywords/aliases per component type for intuitive Japanese & English lookup */
+const COMPONENT_SEARCH_ALIASES: Partial<Record<ComponentType, string>> = {
+  dc_source: '直流 電源 電池 バッテリー dc battery power',
+  ac_source: '交流 電源 正弦波 サイン波 ac sine',
+  gnd: 'グランド アース 接地 0v ground earth',
+  gnd_slash: 'グランド アース 接地 斜線 4本 ground earth',
+  node_dot: '接続端子 ドット 黒丸 接続点 ノード ジャンクション dot node junction',
+  resistor: '抵抗 抵抗器 レジスタ r ohm オーム 新jis',
+  resistor_variable: '可変抵抗 ボリューム vr バリオーム 半固定',
+  potentiometer: 'ポテンショメータ ボリューム 可変抵抗 3端子 vr',
+  capacitor: 'コンデンサ キャパシタ c 無極性',
+  capacitor_polarized: '電解コンデンサ 有極性 ケミコン コンデンサ polarized',
+  capacitor_variable: '可変コンデンサ バリコン トリマ vc',
+  inductor: 'コイル インダクタ チョーク l',
+  diode: 'ダイオード 整流 diode d',
+  zener_diode: 'ツェナー 定電圧 ダイオード zener zd',
+  led: '発光ダイオード ランプ led',
+  switch_spst: 'スイッチ a接点 spst sw 単極',
+  switch_spdt: 'スイッチ c接点 切替 spdt sw',
+  voltmeter: '電圧計 ボルトメータ 計測器 v',
+  ammeter: '電流計 アンメータ 計測器 a',
+  osc_probe: 'オシロスコープ プローブ 観測 測定 ch',
+  power_port: '電源 ポート vcc vdd +5v 供給',
+  transistor_npn: 'npn トランジスタ tr バイポーラ bjt 2sc1815',
+  transistor_pnp: 'pnp トランジスタ tr バイポーラ bjt 2sa1015',
+  phototransistor: 'フォトトランジスタ 受光 光 センサ pt',
+  opamp: 'オペアンプ 演算増幅器 増幅 opamp lm358',
+  logic_and_mil: 'and アンド 論理積 ゲート mil',
+  logic_or_mil: 'or オア 論理和 ゲート mil',
+  logic_not_mil: 'not ノット インバータ 否定 反転 inverter mil',
+  logic_nand_mil: 'nand ナンド 否定論理積 mil',
+  logic_nor_mil: 'nor ノア 否定論理和 mil',
+  logic_xor_mil: 'xor eor exor 排他的論理和 mil',
+  logic_schmitt_not: 'シュミット トリガ インバータ not ヒステリシス schmitt',
+  logic_neg_and: '負論理 and 否定入力 イネーブル',
+  ff_rs: 'rs フリップフロップ ff ラッチ 順序回路',
+  ff_d: 'd フリップフロップ ff ラッチ 順序回路',
+  ff_t: 't フリップフロップ ff カウンタ 順序回路',
+  jk_ff_std: 'jk フリップフロップ ff 標準 左クロック cp カウンタ',
+  jk_ff: 'jk フリップフロップ ff ic内部 上クロック cp 74ls76',
+  logic_and_jis: 'and アンド 論理積 ゲート 新jis',
+  logic_or_jis: 'or オア 論理和 ゲート 新jis',
+  logic_not_jis: 'not ノット インバータ 否定 反転 inverter 新jis',
+  logic_nand_jis: 'nand ナンド 否定論理積 新jis',
+  logic_nor_jis: 'nor ノア 否定論理和 新jis',
+  logic_xor_jis: 'xor eor exor 排他的論理和 新jis',
+  ic_frame: 'ic 内部 フレーム 破線 枠 等価回路',
+  ic_terminal: '外部 端子 白丸 ポート terminal',
+  text_label: 'テキスト ラベル 文字 注記 上線 下付き text label',
+};
+
+/** Normalize Japanese/ASCII text for case-, width-, and kana-insensitive matching */
+function normalizeSearchText(text: string): string {
+  return text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\u3041-\u3096]/g, (ch) =>
+      String.fromCharCode(ch.charCodeAt(0) + 0x60)
+    )
+    .trim();
+}
+
+const favSymbolKey = (type: ComponentType) => `symbol:${type}`;
+const favPresetKey = (id: string) => `preset:${id}`;
+const favMyICKey = (id: string) => `myic:${id}`;
 
 const PalettePreviewSvg: React.FC<{
   type: ComponentType;
@@ -120,6 +190,8 @@ export const ComponentPalette: React.FC = () => {
   const {
     project,
     myICTemplates,
+    favoriteItems,
+    toggleFavoriteItem,
     placingType,
     placingCustomICId,
     placingInlineIC,
@@ -135,9 +207,12 @@ export const ComponentPalette: React.FC = () => {
     showToast,
   } = useCircuitStore();
 
-  // Start with every palette category collapsed on initial load
+  const [searchQuery, setSearchQuery] = useState('');
+
+  // Start with every palette category collapsed on initial load (favorites expanded)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {
+      favorites: false,
       preset_ics: true,
       my_ics: true,
       custom_ics: true,
@@ -234,9 +309,263 @@ export const ComponentPalette: React.FC = () => {
     placingType || placingInlineIC || placingGroupTemplate
   );
 
+  const favoriteSet = useMemo(() => new Set(favoriteItems), [favoriteItems]);
+
+  const normalizedTokens = useMemo(() => {
+    const norm = normalizeSearchText(searchQuery);
+    return norm ? norm.split(/\s+/).filter(Boolean) : [];
+  }, [searchQuery]);
+  const isSearching = normalizedTokens.length > 0;
+
+  const matchesQuery = (haystack: string): boolean => {
+    if (normalizedTokens.length === 0) return true;
+    const norm = normalizeSearchText(haystack);
+    return normalizedTokens.every((tok) => norm.includes(tok));
+  };
+
+  const searchResults = useMemo(() => {
+    if (!isSearching) return null;
+    const symbols = PALETTE_ITEMS.filter((item) => {
+      const catLabel =
+        CATEGORY_META.find((c) => c.id === item.category)?.label ?? '';
+      const aliases = COMPONENT_SEARCH_ALIASES[item.type] ?? '';
+      return matchesQuery(
+        `${item.name} ${item.type} ${item.defaultPrefix} ${item.defaultValue} ${catLabel} ${aliases}`
+      );
+    });
+    const showQuickDip = matchesQuery(
+      'dip パッケージ枠 空き枠 ic 8 14 16 20ピン 汎用'
+    );
+    const presets = PRESET_ICS.filter((entry) =>
+      matchesQuery(
+        `${entry.name} ${entry.subtitle} ${entry.groupTemplate?.description ?? ''} ic 定番 プリセット`
+      )
+    );
+    const myICs = myICTemplates.filter((tpl) =>
+      matchesQuery(`${tpl.name} ${tpl.description ?? ''} マイic`)
+    );
+    const customICs = project.customICTemplates.filter((tpl) =>
+      matchesQuery(`${tpl.modelName} ${tpl.description ?? ''} カスタムic dip sip`)
+    );
+    const total =
+      symbols.length +
+      (showQuickDip ? 1 : 0) +
+      presets.length +
+      myICs.length +
+      customICs.length;
+    return { symbols, showQuickDip, presets, myICs, customICs, total };
+  }, [isSearching, myICTemplates, normalizedTokens, project.customICTemplates]);
+
+  const resolvedFavorites = useMemo(() => {
+    const symbols: PaletteItemMeta[] = [];
+    const presets: PresetICEntry[] = [];
+    const myICs: MyICGroupTemplate[] = [];
+
+    for (const key of favoriteItems) {
+      if (key.startsWith('symbol:')) {
+        const type = key.slice('symbol:'.length) as ComponentType;
+        const found = PALETTE_ITEMS.find((i) => i.type === type);
+        if (found) symbols.push(found);
+      } else if (key.startsWith('preset:')) {
+        const id = key.slice('preset:'.length);
+        const found = PRESET_ICS.find((p) => p.id === id);
+        if (found) presets.push(found);
+      } else if (key.startsWith('myic:')) {
+        const id = key.slice('myic:'.length);
+        const found = myICTemplates.find((m) => m.id === id);
+        if (found) myICs.push(found);
+      }
+    }
+    return {
+      symbols,
+      presets,
+      myICs,
+      total: symbols.length + presets.length + myICs.length,
+    };
+  }, [favoriteItems, myICTemplates]);
+
+  const renderSymbolTile = (item: PaletteItemMeta, keyPrefix = '') => {
+    const isActive =
+      placingType === item.type &&
+      placingCustomICId === null &&
+      placingInlineIC === null;
+    const favKey = favSymbolKey(item.type);
+    const isFav = favoriteSet.has(favKey);
+
+    return (
+      <div
+        key={`${keyPrefix}${item.type}`}
+        draggable
+        onDragStart={(e) => handleDragStart(e, item.type)}
+        onClick={() => setPlacingComponent(isActive ? null : item.type)}
+        className={`group relative flex flex-col items-center justify-center p-1.5 rounded-md border text-center transition-all cursor-grab active:cursor-grabbing ${
+          isActive
+            ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-500'
+            : 'border-slate-200/80 hover:border-blue-300 hover:bg-slate-50'
+        }`}
+        title={`${item.name}（クリックまたはドラッグで配置）`}
+      >
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleFavoriteItem(favKey);
+          }}
+          className={`absolute top-0.5 right-0.5 p-0.5 rounded transition-opacity ${
+            isFav
+              ? 'opacity-100 text-amber-500 hover:text-amber-600'
+              : 'opacity-0 group-hover:opacity-100 text-slate-300 hover:text-amber-500'
+          }`}
+          title={isFav ? 'お気に入りから解除' : 'お気に入りに追加'}
+        >
+          <Star className={`w-3 h-3 ${isFav ? 'fill-amber-400' : ''}`} />
+        </button>
+        <PalettePreviewSvg type={item.type} />
+        <span className="text-[10px] leading-tight text-slate-700 mt-1 line-clamp-1">
+          {item.name}
+        </span>
+      </div>
+    );
+  };
+
+  const renderPresetRow = (entry: PresetICEntry, keyPrefix = '') => {
+    const isActive =
+      (entry.kind === 'group' &&
+        placingGroupTemplate?.id === entry.groupTemplate?.id) ||
+      (entry.kind === 'custom_ic' &&
+        placingInlineIC?.id === entry.icTemplate?.id) ||
+      (entry.kind === 'component' && placingType === entry.componentType);
+    const favKey = favPresetKey(entry.id);
+    const isFav = favoriteSet.has(favKey);
+
+    return (
+      <div
+        key={`${keyPrefix}${entry.id}`}
+        onClick={() => handleSelectPresetIC(entry)}
+        className={`group w-full flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md border text-left cursor-pointer transition-all ${
+          isActive
+            ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-500'
+            : 'border-slate-200/80 hover:border-blue-300 hover:bg-slate-50'
+        }`}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] font-semibold text-slate-800 truncate">
+            {entry.name}
+          </div>
+          <div className="text-[10px] text-slate-500 truncate">
+            {entry.subtitle}
+          </div>
+        </div>
+        <span
+          className={`shrink-0 text-[9px] px-1.5 py-0.5 rounded font-medium ${
+            entry.kind === 'group'
+              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+              : 'bg-slate-100 text-slate-600'
+          }`}
+        >
+          {entry.kind === 'group' ? '内部付' : '記号'}
+        </span>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleFavoriteItem(favKey);
+          }}
+          className={`p-0.5 rounded shrink-0 transition-opacity ${
+            isFav
+              ? 'opacity-100 text-amber-500 hover:text-amber-600'
+              : 'opacity-0 group-hover:opacity-100 text-slate-300 hover:text-amber-500'
+          }`}
+          title={isFav ? 'お気に入りから解除' : 'お気に入りに追加'}
+        >
+          <Star className={`w-3.5 h-3.5 ${isFav ? 'fill-amber-400' : ''}`} />
+        </button>
+      </div>
+    );
+  };
+
+  const renderMyICRow = (
+    tpl: MyICGroupTemplate,
+    keyPrefix = '',
+    showEditActions = true
+  ) => {
+    const isActive = placingGroupTemplate?.id === tpl.id;
+    const favKey = favMyICKey(tpl.id);
+    const isFav = favoriteSet.has(favKey);
+
+    return (
+      <div
+        key={`${keyPrefix}${tpl.id}`}
+        onClick={() => setPlacingGroupTemplate(isActive ? null : tpl)}
+        className={`group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md border cursor-pointer transition-all ${
+          isActive
+            ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-500'
+            : 'border-slate-200 hover:border-blue-300 hover:bg-slate-50'
+        }`}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] font-semibold text-slate-800 truncate">
+            {tpl.name}
+          </div>
+          {tpl.description && (
+            <div className="text-[10px] text-slate-500 truncate">
+              {tpl.description}
+            </div>
+          )}
+        </div>
+        <div className="flex items-center gap-0.5 shrink-0">
+          {showEditActions && (
+            <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const next = window.prompt('マイICの名前を変更:', tpl.name);
+                  if (next && next.trim()) {
+                    renameMyICTemplate(tpl.id, next.trim());
+                  }
+                }}
+                className="p-1 text-slate-400 hover:text-blue-600"
+                title="名前変更"
+              >
+                <Pencil className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  deleteMyICTemplate(tpl.id);
+                }}
+                className="p-1 text-slate-400 hover:text-red-600"
+                title="マイIC削除"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleFavoriteItem(favKey);
+            }}
+            className={`p-0.5 rounded transition-opacity ${
+              isFav
+                ? 'opacity-100 text-amber-500 hover:text-amber-600'
+                : 'opacity-0 group-hover:opacity-100 text-slate-300 hover:text-amber-500'
+            }`}
+            title={isFav ? 'お気に入りから解除' : 'お気に入りに追加'}
+          >
+            <Star className={`w-3.5 h-3.5 ${isFav ? 'fill-amber-400' : ''}`} />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <aside className="w-60 bg-slate-50 border-r border-slate-200 flex flex-col h-full shrink-0 overflow-hidden">
-      <div className="px-3 py-2.5 border-b border-slate-200 bg-white flex items-center justify-between">
+      <div className="px-3 py-2.5 border-b border-slate-200 bg-white flex items-center justify-between shrink-0">
         <span className="text-xs font-semibold text-slate-700 tracking-wide">
           部品パレット
         </span>
@@ -251,7 +580,198 @@ export const ComponentPalette: React.FC = () => {
         )}
       </div>
 
+      {/* Real-time Component & IC Search Bar */}
+      <div className="px-2 py-2 bg-white border-b border-slate-200 shrink-0">
+        <div className="relative flex items-center">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="部品・ICを検索..."
+            className="w-full pl-7 pr-6 py-1.5 text-xs bg-slate-50 focus:bg-white border border-slate-200 focus:border-blue-400 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-400 text-slate-800 placeholder:text-slate-400"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-1.5 p-0.5 text-slate-400 hover:text-slate-700 rounded"
+              title="検索をクリア"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
       <div className="flex-1 overflow-y-auto p-2 space-y-2">
+        {/* Search Results Mode */}
+        {isSearching && searchResults ? (
+          searchResults.total === 0 ? (
+            <div className="py-8 px-3 text-center text-xs text-slate-400">
+              一致する部品が見つかりません
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {searchResults.symbols.length > 0 && (
+                <div className="bg-white border border-slate-200/80 rounded-lg p-1.5 space-y-1.5">
+                  <div className="px-1 text-[10px] font-semibold text-slate-500">
+                    電子部品 ({searchResults.symbols.length})
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {searchResults.symbols.map((item) =>
+                      renderSymbolTile(item, 'search_')
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {searchResults.showQuickDip && (
+                <div className="bg-white border border-slate-200/80 rounded-lg p-1.5 space-y-1.5">
+                  <div className="px-1 text-[10px] font-semibold text-slate-500">
+                    ICパッケージ枠
+                  </div>
+                  <div
+                    onClick={() =>
+                      setPlacingInlineIC(
+                        isQuickDipActive ? null : quickDipTemplate
+                      )
+                    }
+                    className={`p-2 rounded-md border cursor-pointer transition-all ${
+                      isQuickDipActive
+                        ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-500'
+                        : 'border-slate-200/80 hover:border-blue-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <PalettePreviewSvg
+                        type="custom_ic"
+                        customICData={{
+                          ...quickDipTemplate,
+                          showPinNumbers:
+                            project.settings.defaults.dipDefaultShowPinNumbers,
+                        }}
+                      />
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-semibold text-slate-800">
+                          DIPパッケージ枠
+                        </div>
+                        <div className="text-[9px] text-slate-500">
+                          空き枠 ({dipPinCount}ピン・即配置)
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {searchResults.presets.length > 0 && (
+                <div className="bg-white border border-slate-200/80 rounded-lg p-1.5 space-y-1">
+                  <div className="px-1 text-[10px] font-semibold text-slate-500">
+                    定番ICプリセット ({searchResults.presets.length})
+                  </div>
+                  {searchResults.presets.map((entry) =>
+                    renderPresetRow(entry, 'search_')
+                  )}
+                </div>
+              )}
+
+              {searchResults.myICs.length > 0 && (
+                <div className="bg-white border border-slate-200/80 rounded-lg p-1.5 space-y-1">
+                  <div className="px-1 text-[10px] font-semibold text-slate-500">
+                    マイIC ({searchResults.myICs.length})
+                  </div>
+                  {searchResults.myICs.map((tpl) =>
+                    renderMyICRow(tpl, 'search_', false)
+                  )}
+                </div>
+              )}
+
+              {searchResults.customICs.length > 0 && (
+                <div className="bg-white border border-slate-200/80 rounded-lg p-1.5 space-y-1">
+                  <div className="px-1 text-[10px] font-semibold text-slate-500">
+                    カスタムIC ({searchResults.customICs.length})
+                  </div>
+                  {searchResults.customICs.map((tpl) => {
+                    const isActive =
+                      placingType === 'custom_ic' && placingCustomICId === tpl.id;
+                    return (
+                      <div
+                        key={`search_cic_${tpl.id}`}
+                        onClick={() =>
+                          setPlacingComponent(
+                            isActive ? null : 'custom_ic',
+                            isActive ? null : tpl.id
+                          )
+                        }
+                        className={`flex items-center gap-2 p-1.5 rounded-md border cursor-pointer transition-all ${
+                          isActive
+                            ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-500'
+                            : 'border-slate-200 hover:border-blue-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        <PalettePreviewSvg type="custom_ic" customICData={tpl} />
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-slate-800 truncate">
+                            {tpl.modelName}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )
+        ) : (
+        <>
+        {/* Pinned Favorites Section (expanded by default when >= 1 favorite exists) */}
+        {resolvedFavorites.total > 0 && (
+          <div className="bg-amber-50/50 border border-amber-200/80 rounded-lg overflow-hidden">
+            <button
+              type="button"
+              onClick={() => toggleCategory('favorites')}
+              className="w-full px-2.5 py-2 flex items-center justify-between text-xs font-semibold text-amber-900 hover:bg-amber-50 transition-colors"
+            >
+              <span className="flex items-center gap-1.5">
+                <Star className="w-3.5 h-3.5 text-amber-500 fill-amber-400" />
+                お気に入り ({resolvedFavorites.total})
+              </span>
+              {collapsed['favorites'] ? (
+                <ChevronRight className="w-3.5 h-3.5 text-amber-600" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-amber-600" />
+              )}
+            </button>
+
+            {!collapsed['favorites'] && (
+              <div className="p-1.5 pt-0 space-y-1.5">
+                {resolvedFavorites.symbols.length > 0 && (
+                  <div className="grid grid-cols-2 gap-1.5 bg-white/80 p-1 rounded-md">
+                    {resolvedFavorites.symbols.map((item) =>
+                      renderSymbolTile(item, 'fav_')
+                    )}
+                  </div>
+                )}
+                {resolvedFavorites.presets.length > 0 && (
+                  <div className="space-y-1 bg-white/80 p-1 rounded-md">
+                    {resolvedFavorites.presets.map((entry) =>
+                      renderPresetRow(entry, 'fav_')
+                    )}
+                  </div>
+                )}
+                {resolvedFavorites.myICs.length > 0 && (
+                  <div className="space-y-1 bg-white/80 p-1 rounded-md">
+                    {resolvedFavorites.myICs.map((tpl) =>
+                      renderMyICRow(tpl, 'fav_', false)
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {CATEGORY_META.map((cat) => {
           const items = PALETTE_ITEMS.filter((i) => i.category === cat.id);
           const isCollapsed = Boolean(collapsed[cat.id]);
@@ -277,34 +797,7 @@ export const ComponentPalette: React.FC = () => {
               {!isCollapsed && (
                 <div className="p-1.5 pt-0 space-y-1.5">
                   <div className="grid grid-cols-2 gap-1.5">
-                    {items.map((item) => {
-                      const isActive =
-                        placingType === item.type &&
-                        placingCustomICId === null &&
-                        placingInlineIC === null;
-                      return (
-                        <button
-                          key={item.type}
-                          type="button"
-                          draggable
-                          onDragStart={(e) => handleDragStart(e, item.type)}
-                          onClick={() =>
-                            setPlacingComponent(isActive ? null : item.type)
-                          }
-                          className={`flex flex-col items-center justify-center p-1.5 rounded-md border text-center transition-all cursor-grab active:cursor-grabbing ${
-                            isActive
-                              ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-500'
-                              : 'border-slate-200/80 hover:border-blue-300 hover:bg-slate-50'
-                          }`}
-                          title={`${item.name}（クリックまたはドラッグで配置）`}
-                        >
-                          <PalettePreviewSvg type={item.type} />
-                          <span className="text-[10px] leading-tight text-slate-700 mt-1 line-clamp-1">
-                            {item.name}
-                          </span>
-                        </button>
-                      );
-                    })}
+                    {items.map((item) => renderSymbolTile(item))}
                   </div>
 
                   {/* Quick Empty DIP Package Frame inside IC・内部回路 category */}
@@ -424,45 +917,7 @@ export const ComponentPalette: React.FC = () => {
 
           {!collapsed['preset_ics'] && (
             <div className="p-1.5 pt-0 space-y-1">
-              {PRESET_ICS.map((entry) => {
-                const isActive =
-                  (entry.kind === 'group' &&
-                    placingGroupTemplate?.id === entry.groupTemplate?.id) ||
-                  (entry.kind === 'custom_ic' &&
-                    placingInlineIC?.id === entry.icTemplate?.id) ||
-                  (entry.kind === 'component' &&
-                    placingType === entry.componentType);
-                return (
-                  <button
-                    key={entry.id}
-                    type="button"
-                    onClick={() => handleSelectPresetIC(entry)}
-                    className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md border text-left transition-all ${
-                      isActive
-                        ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-500'
-                        : 'border-slate-200/80 hover:border-blue-300 hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-semibold text-slate-800 truncate">
-                        {entry.name}
-                      </div>
-                      <div className="text-[10px] text-slate-500 truncate">
-                        {entry.subtitle}
-                      </div>
-                    </div>
-                    <span
-                      className={`shrink-0 text-[9px] px-1.5 py-0.5 rounded font-medium ${
-                        entry.kind === 'group'
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          : 'bg-slate-100 text-slate-600'
-                      }`}
-                    >
-                      {entry.kind === 'group' ? '内部付' : '記号'}
-                    </span>
-                  </button>
-                );
-              })}
+              {PRESET_ICS.map((entry) => renderPresetRow(entry))}
             </div>
           )}
         </div>
@@ -523,56 +978,7 @@ export const ComponentPalette: React.FC = () => {
                 キャンバスでIC枠と中身を範囲選択し、右パネルの「マイICとして保存」で登録できます
               </p>
             ) : (
-              myICTemplates.map((tpl) => {
-                const isActive = placingGroupTemplate?.id === tpl.id;
-                return (
-                  <div
-                    key={tpl.id}
-                    onClick={() => setPlacingGroupTemplate(isActive ? null : tpl)}
-                    className={`group flex items-center justify-between gap-2 px-2 py-1.5 rounded-md border cursor-pointer transition-all ${
-                      isActive
-                        ? 'border-blue-500 bg-blue-50 ring-1 ring-blue-500'
-                        : 'border-slate-200 hover:border-blue-300 hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-semibold text-slate-800 truncate">
-                        {tpl.name}
-                      </div>
-                      <div className="text-[10px] text-slate-500 truncate">
-                        {tpl.description}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const next = window.prompt('マイICの名前を変更:', tpl.name);
-                          if (next && next.trim()) {
-                            renameMyICTemplate(tpl.id, next.trim());
-                          }
-                        }}
-                        className="p-1 text-slate-400 hover:text-blue-600"
-                        title="名前変更"
-                      >
-                        <Pencil className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          deleteMyICTemplate(tpl.id);
-                        }}
-                        className="p-1 text-slate-400 hover:text-red-600"
-                        title="マイIC削除"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })
+              myICTemplates.map((tpl) => renderMyICRow(tpl))
             )}
           </div>
           )}
@@ -680,6 +1086,8 @@ export const ComponentPalette: React.FC = () => {
           </div>
           )}
         </div>
+        </>
+        )}
       </div>
     </aside>
   );

@@ -8,6 +8,7 @@ import {
   Plus,
   SlidersHorizontal,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import {
   DEFAULT_STROKE_WIDTH,
@@ -100,6 +101,7 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
     signalId: string;
     value: TimingLevel;
   } | null>(null);
+  const [hazardBoundaryInput, setHazardBoundaryInput] = useState<number>(10);
 
   // Keep selectedSignalId valid when switching pages or deleting rows
   useEffect(() => {
@@ -141,14 +143,37 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
     updateActiveTimingChart({ ...chartData, signals: nextSignals }, recordHistory);
   };
 
+  const handleToggleHazard = (signalId: string, boundaryIdx: number) => {
+    const clamped = Math.max(0, Math.min(chartData.stepCount, Math.round(boundaryIdx)));
+    const nextSignals = chartData.signals.map((sig) => {
+      if (sig.id !== signalId) return sig;
+      const existing = sig.hazards ?? [];
+      const hasIt = existing.includes(clamped);
+      const nextHazards = hasIt
+        ? existing.filter((b) => b !== clamped)
+        : [...existing, clamped].sort((a, b) => a - b);
+      return { ...sig, hazards: nextHazards };
+    });
+    updateActiveTimingChart({ ...chartData, signals: nextSignals });
+  };
+
   const handleCellMouseDown = (
     signalId: string,
     stepIdx: number,
-    e: React.MouseEvent
+    e: React.MouseEvent<SVGRectElement>
   ) => {
     if (e.button !== 0) return;
     e.preventDefault();
     setSelectedSignalId(signalId);
+
+    // Alt + Click inserts or removes a glitch/hazard spike at the nearest step boundary
+    if (e.altKey) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const relX = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+      const boundaryIdx = relX >= 0.5 ? stepIdx + 1 : stepIdx;
+      handleToggleHazard(signalId, boundaryIdx);
+      return;
+    }
 
     const sig = chartData.signals.find((s) => s.id === signalId);
     if (!sig) return;
@@ -181,15 +206,26 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
   const handleStepCountChange = (nextCount: number) => {
     const clamped = Math.max(8, Math.min(64, Math.round(nextCount)));
     const nextSignals = chartData.signals.map((sig) => {
-      if (sig.values.length === clamped) return sig;
+      const trimmedHazards = sig.hazards?.filter((b) => b <= clamped);
+      if (sig.values.length === clamped) {
+        return trimmedHazards ? { ...sig, hazards: trimmedHazards } : sig;
+      }
       if (sig.values.length > clamped) {
-        return { ...sig, values: sig.values.slice(0, clamped) };
+        return {
+          ...sig,
+          values: sig.values.slice(0, clamped),
+          hazards: trimmedHazards,
+        };
       }
       const extra: TimingLevel[] = Array.from(
         { length: clamped - sig.values.length },
         () => '0'
       );
-      return { ...sig, values: [...sig.values, ...extra] };
+      return {
+        ...sig,
+        values: [...sig.values, ...extra],
+        hazards: trimmedHazards,
+      };
     });
     const nextGuides = chartData.guides.filter((g) => g <= clamped);
     updateActiveTimingChart({
@@ -299,7 +335,11 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
             <kbd className="px-1 py-0.5 bg-white border border-slate-300 rounded text-[10px]">
               Shift
             </kbd>
-            +クリックで <strong>Z</strong>） ・ 上部目盛りの境界クリックで縦の破線ガイドを切替
+            +クリックで <strong>Z</strong>、
+            <kbd className="px-1 py-0.5 bg-white border border-slate-300 rounded text-[10px]">
+              Alt
+            </kbd>
+            +境界クリックで<strong>ハザード</strong>） ・ 上部目盛りで縦破線ガイドを切替
           </span>
         </div>
 
@@ -478,6 +518,24 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
                         strokeLinejoin="miter"
                       />
                     )}
+
+                    {/* Hazard / Glitch Spike Pulses (0 -> 1 -> 0 thin spike at step boundary) */}
+                    {(sig.hazards ?? []).map((bIdx) => {
+                      if (bIdx < 0 || bIdx > stepCount) return null;
+                      const hx = labelColW + bIdx * stepWidth;
+                      const yLow = rowTop + rowHeight - 7;
+                      const yHigh = rowTop + 7;
+                      return (
+                        <path
+                          key={`haz_${sig.id}_${bIdx}`}
+                          d={`M ${hx - 1.2} ${yLow} L ${hx - 1.2} ${yHigh} L ${hx + 1.2} ${yHigh} L ${hx + 1.2} ${yLow}`}
+                          fill="none"
+                          stroke="#000000"
+                          strokeWidth={DEFAULT_STROKE_WIDTH * 0.85}
+                          strokeLinejoin="miter"
+                        />
+                      );
+                    })}
                   </g>
                 );
               })}
@@ -696,6 +754,58 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
                     全 {lvl}
                   </button>
                 ))}
+              </div>
+
+              {/* Hazard / Glitch Spike Insertion */}
+              <div className="pt-2 border-t border-blue-200/70 space-y-1.5">
+                <span className="text-[10px] text-blue-900 font-medium flex items-center gap-1">
+                  <Zap className="w-3 h-3 text-amber-600" />
+                  ハザード (スパイク) 挿入 / 解除
+                </span>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="number"
+                    min={0}
+                    max={stepCount}
+                    value={hazardBoundaryInput}
+                    onChange={(e) =>
+                      setHazardBoundaryInput(
+                        Math.max(0, Math.min(stepCount, Number(e.target.value) || 0))
+                      )
+                    }
+                    className="w-14 px-1.5 py-1 text-[11px] bg-white border border-blue-200 rounded text-center tabular-nums"
+                    title="ハザードを挿入するステップ境界番号 (0〜ステップ数)"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleToggleHazard(selectedSignal.id, hazardBoundaryInput)
+                    }
+                    className="flex-1 py-1 px-2 text-[10px] rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-medium transition-colors"
+                  >
+                    {(selectedSignal.hazards ?? []).includes(hazardBoundaryInput)
+                      ? `境界 ${hazardBoundaryInput} を解除`
+                      : `境界 ${hazardBoundaryInput} に挿入`}
+                  </button>
+                </div>
+                {(selectedSignal.hazards ?? []).length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {(selectedSignal.hazards ?? []).map((bIdx) => (
+                      <button
+                        key={bIdx}
+                        type="button"
+                        onClick={() => handleToggleHazard(selectedSignal.id, bIdx)}
+                        className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] rounded bg-white border border-amber-300 text-amber-800 hover:bg-red-50 hover:border-red-300 hover:text-red-700"
+                        title="クリックでハザードを解除"
+                      >
+                        ⚡{bIdx} ×
+                      </button>
+                    ))}
+                  </div>
+                )}
+                <p className="text-[9px] text-blue-800/75">
+                  マス目境界を Alt + クリックでも挿入/解除できます
+                </p>
               </div>
             </div>
           )}
