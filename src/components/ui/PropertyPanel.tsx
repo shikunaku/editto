@@ -18,6 +18,7 @@ import {
   type Rotation,
 } from '../../types/circuit';
 import { evaluateLogicCircuitToTruthTable } from '../../utils/logicEvaluator';
+import { findWireCrossings } from '../../utils/router';
 import { CustomICControls } from './property/CustomICControls';
 import { FlipFlopControls } from './property/FlipFlopControls';
 
@@ -44,8 +45,12 @@ export const PropertyPanel: React.FC<PropertyPanelProps> = ({
     clearSelection,
     setSaveMyICModalOpen,
     createTruthTablePage,
+    toggleManualJunction,
     showToast,
   } = useCircuitStore();
+
+  const activePage = project.pages.find((p) => p.id === project.activePageId);
+  const manualJunctions = activePage?.manualJunctions ?? [];
 
   const handleSaveAsMyIC = () => {
     setSaveMyICModalOpen(true);
@@ -64,9 +69,9 @@ export const PropertyPanel: React.FC<PropertyPanelProps> = ({
       const res = evaluateLogicCircuitToTruthTable(
         selectedComponents,
         relevantWires,
-        project.components
+        project.components,
+        manualJunctions
       );
-      const activePage = project.pages.find((p) => p.id === project.activePageId);
       const tableKindLabel = res.isSequential ? '状態遷移表' : '真理値表';
       const pageTitle = `${activePage?.name ?? '回路'} ${tableKindLabel}`;
       createTruthTablePage(pageTitle, res.data);
@@ -678,9 +683,49 @@ export const PropertyPanel: React.FC<PropertyPanelProps> = ({
                 経由点数: {singleWire.waypoints.length}
               </p>
               <p className="text-[11px] text-slate-500 leading-relaxed">
-                選択中の配線上をクリックすると、そのグリッド点からT字分岐配線を開始できます。
+                選択中の配線上をクリックすると、そのグリッド点からT字分岐配線を開始できます。十字交差（＋）の交点をクリックすると接続ドット（●）を切替できます。
               </p>
             </div>
+            {(() => {
+              const wireCrossings = findWireCrossings(
+                project.wires,
+                project.components
+              ).filter((c) => c.wireIds.includes(singleWire.id));
+              if (wireCrossings.length === 0) return null;
+              return (
+                <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">
+                  <p className="text-[11px] font-semibold text-slate-700">
+                    十字交差の接続ドット (●) 切替
+                  </p>
+                  <div className="space-y-1.5">
+                    {wireCrossings.map((c) => {
+                      const isOn = manualJunctions.some(
+                        (mp) =>
+                          Math.abs(mp.x - c.point.x) <= 1 &&
+                          Math.abs(mp.y - c.point.y) <= 1
+                      );
+                      return (
+                        <button
+                          key={`${c.point.x}_${c.point.y}`}
+                          type="button"
+                          onClick={() => toggleManualJunction(c.point)}
+                          className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-md border text-[11px] font-medium transition-colors ${
+                            isOn
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          <span className="tabular-nums">
+                            交点 ({c.point.x}, {c.point.y})
+                          </span>
+                          <span>{isOn ? '● 接続 ON' : '＋ 立体交差'}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
             <button
               type="button"
               onClick={deleteSelection}

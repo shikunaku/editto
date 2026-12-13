@@ -24,7 +24,10 @@ import {
   snapToGrid,
   type ResolvedPin,
 } from '../../utils/geometry';
-import { findWireAtPoint, wireIntersectsBounds } from '../../utils/router';
+import {
+  findSnappedPointOnWire,
+  wireIntersectsBounds,
+} from '../../utils/router';
 import { SymbolRenderer } from '../symbols/SymbolRenderer';
 import { GridLayer } from './GridLayer';
 import { SelectionLayer } from './SelectionLayer';
@@ -99,6 +102,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
     addWireWaypoint,
     finishWire,
     cancelWire,
+    toggleManualJunction,
   } = useCircuitStore();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -373,8 +377,19 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
         setHoveredPin(pin);
 
         if (!pin) {
-          const wireHit = findWireAtPoint(project.wires, project.components, snapped, 4);
-          setHoveredWirePoint(wireHit ? snapped : null);
+          const draftAnchor = activeWireDraft
+            ? activeWireDraft.waypoints[activeWireDraft.waypoints.length - 1] ??
+              activeWireDraft.fromPoint
+            : null;
+          const wireSnap = findSnappedPointOnWire(
+            project.wires,
+            project.components,
+            world,
+            gridSize,
+            8,
+            !isDiagonalDraft ? draftAnchor : null
+          );
+          setHoveredWirePoint(wireSnap ? wireSnap.point : null);
         } else {
           setHoveredWirePoint(null);
         }
@@ -384,9 +399,11 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       }
     },
     [
+      activeWireDraft,
       clientToWorld,
       dragState,
       gridSize,
+      isDiagonalDraft,
       isPanMode,
       moveElementsByDelta,
       placingType,
@@ -467,9 +484,19 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       // Holding Shift (or Diagonal mode) draws a direct straight/diagonal segment
       if (activeWireDraft) {
         const useDiagonal = wireRoutingMode === 'diagonal' || e.shiftKey;
-        const wireHit = findWireAtPoint(project.wires, project.components, snapped, 4);
-        if (wireHit) {
-          finishWire(null, snapped, useDiagonal);
+        const draftAnchor =
+          activeWireDraft.waypoints[activeWireDraft.waypoints.length - 1] ??
+          activeWireDraft.fromPoint;
+        const wireSnap = findSnappedPointOnWire(
+          project.wires,
+          project.components,
+          world,
+          gridSize,
+          8,
+          !useDiagonal ? draftAnchor : null
+        );
+        if (wireSnap) {
+          finishWire(null, wireSnap.point, useDiagonal);
         } else {
           addWireWaypoint(snapped, useDiagonal);
         }
@@ -512,17 +539,23 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       }
 
       // 5. Hit-test existing wire grid point
-      const wireHit = findWireAtPoint(project.wires, project.components, snapped, 4);
-      if (wireHit && hoveredWirePoint) {
+      const wireSnap = findSnappedPointOnWire(
+        project.wires,
+        project.components,
+        world,
+        gridSize,
+        8
+      );
+      if (wireSnap && hoveredWirePoint) {
         if (e.shiftKey) {
-          toggleSelection(wireHit.id);
+          toggleSelection(wireSnap.wire.id);
           return;
         }
-        if (selectedIds.length === 1 && selectedIds[0] === wireHit.id) {
-          startWire(null, snapped);
+        if (selectedIds.length === 1 && selectedIds[0] === wireSnap.wire.id) {
+          startWire(null, wireSnap.point);
           return;
         }
-        selectSingle(wireHit.id);
+        selectSingle(wireSnap.wire.id);
         return;
       }
 
@@ -720,11 +753,18 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       }
 
       const world = clientToWorld(e.clientX, e.clientY);
-      const snapped = snapPointToGrid(world, gridSize);
+      const wireSnap = findSnappedPointOnWire(
+        project.wires,
+        project.components,
+        world,
+        gridSize,
+        10
+      );
+      const branchPoint = wireSnap ? wireSnap.point : snapPointToGrid(world, gridSize);
 
-      // If this single wire is already selected, clicking a grid point starts a T-junction branch
+      // If this single wire is already selected, clicking on the wire starts a T-junction branch
       if (selectedIds.length === 1 && selectedIds[0] === wireId) {
-        startWire(null, snapped);
+        startWire(null, branchPoint);
         return;
       }
       selectSingle(wireId);
@@ -734,6 +774,8 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       clientToWorld,
       gridSize,
       placingType,
+      project.components,
+      project.wires,
       selectSingle,
       selectedIds,
       isPanMode,
@@ -852,15 +894,20 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
             </g>
           ))}
 
-          {/* Layer 2: Wires & Automatic T-Junctions */}
+          {/* Layer 2: Wires & Automatic / Manual Junctions */}
           <WireLayer
             wires={project.wires}
             components={project.components}
+            manualJunctions={activePage?.manualJunctions ?? []}
+            gridSize={gridSize}
             selectedIds={selectedIds}
             activeWireDraft={activeWireDraft}
             draftDiagonal={isDiagonalDraft}
-            cursorWorldPoint={hoveredPin?.point ?? cursorWorld}
+            cursorWorldPoint={hoveredPin?.point ?? hoveredWirePoint ?? cursorWorld}
+            hoveredPin={hoveredPin}
+            hoveredWirePoint={hoveredWirePoint}
             onSelectWire={handleSelectWire}
+            onToggleManualJunction={toggleManualJunction}
           />
 
           {/* Layer 3: Foreground Electronic Components (supports compact/mini scale) */}

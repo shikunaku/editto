@@ -302,6 +302,8 @@ export interface CircuitPage {
   kind: PageKind;
   components: CircuitComponent[];
   wires: Wire[];
+  /** User-toggled manual junction dots (●) at 2-wire '+' crossings */
+  manualJunctions?: Point[];
   zoom: number;
   pan: Point;
   timingChart?: TimingChartData;

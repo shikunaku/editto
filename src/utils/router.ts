@@ -1,5 +1,13 @@
-import type { CircuitComponent, Point, Wire } from '../types/circuit';
-import { type Bounds, resolvePinPosition } from './geometry';
+import { GRID_SIZE } from '../constants/grid';
+import type { CircuitComponent, PinRef, Point, Wire } from '../types/circuit';
+import {
+  type Bounds,
+  getAbsolutePinPosition,
+  getComponentPins,
+  resolvePinPosition,
+  rotatePoint,
+  snapToGrid,
+} from './geometry';
 
 const EPS = 0.5;
 
@@ -73,17 +81,663 @@ export function buildDirectPolyline(
 }
 
 /**
- * Compute the next segment points from `prev` to `target` in either orthogonal (L-shape)
- * or diagonal (direct straight line) mode.
+ * Compute the obstacle body rectangle (in world coordinates) for a component.
+ * Excludes non-blocking container/annotation elements (IC frames, DIP packages, text, nodes)
+ * and keeps the obstacle strictly inside the pin tips so wires can cleanly connect to pins
+ * while routing around the symbol body.
+ */
+function getComponentBodyLocalBounds(comp: CircuitComponent): Bounds | null {
+  switch (comp.type) {
+    case 'ic_frame':
+    case 'custom_ic':
+    case 'text_label':
+    case 'node_dot':
+    case 'ic_terminal':
+      return null;
+
+    case 'ff_rs':
+    case 'ff_d':
+    case 'ff_t':
+    case 'jk_ff':
+    case 'jk_ff_std':
+      return { minX: -42, minY: -42, maxX: 42, maxY: 42, width: 84, height: 84 };
+
+    case 'logic_and_mil':
+    case 'logic_or_mil':
+    case 'logic_nand_mil':
+    case 'logic_nor_mil':
+    case 'logic_neg_and':
+    case 'logic_and_jis':
+    case 'logic_or_jis':
+    case 'logic_nand_jis':
+    case 'logic_nor_jis': {
+      const hh = comp.inputCount === 4 ? 46 : 26;
+      return { minX: -36, minY: -hh, maxX: 36, maxY: hh, width: 72, height: hh * 2 };
+    }
+
+    case 'logic_xor_mil':
+    case 'logic_xor_jis':
+      return { minX: -36, minY: -26, maxX: 36, maxY: 26, width: 72, height: 52 };
+
+    case 'logic_not_mil':
+    case 'logic_not_jis':
+    case 'logic_schmitt_not':
+      return { minX: -32, minY: -20, maxX: 32, maxY: 20, width: 64, height: 40 };
+
+    case 'opamp':
+      return { minX: -36, minY: -32, maxX: 36, maxY: 32, width: 72, height: 64 };
+
+    case 'transistor_npn':
+    case 'transistor_pnp':
+    case 'phototransistor':
+      return { minX: -22, minY: -24, maxX: 26, maxY: 24, width: 48, height: 48 };
+
+    case 'dc_source':
+    case 'ac_source':
+      return { minX: -20, minY: -22, maxX: 20, maxY: 22, width: 40, height: 44 };
+
+    case 'gnd':
+    case 'gnd_slash':
+      return { minX: -16, minY: -4, maxX: 16, maxY: 14, width: 32, height: 18 };
+
+    case 'osc_probe':
+    case 'power_port':
+      return { minX: -14, minY: -14, maxX: 14, maxY: 6, width: 28, height: 20 };
+
+    default:
+      // 2-terminal passives, diodes, switches, meters, potentiometer
+      return { minX: -24, minY: -14, maxX: 24, maxY: 14, width: 48, height: 28 };
+  }
+}
+
+export function getComponentObstacleRects(components: CircuitComponent[]): Bounds[] {
+  const rects: Bounds[] = [];
+  for (const comp of components) {
+    const local = getComponentBodyLocalBounds(comp);
+    if (!local) continue;
+    const scale = comp.scale ?? 1;
+    const corners = [
+      rotatePoint({ x: local.minX * scale, y: local.minY * scale }, comp.rotation),
+      rotatePoint({ x: local.maxX * scale, y: local.minY * scale }, comp.rotation),
+      rotatePoint({ x: local.maxX * scale, y: local.maxY * scale }, comp.rotation),
+      rotatePoint({ x: local.minX * scale, y: local.maxY * scale }, comp.rotation),
+    ];
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const c of corners) {
+      const wx = comp.x + c.x;
+      const wy = comp.y + c.y;
+      if (wx < minX) minX = wx;
+      if (wy < minY) minY = wy;
+      if (wx > maxX) maxX = wx;
+      if (wy > maxY) maxY = wy;
+    }
+    rects.push({ minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY });
+  }
+  return rects;
+}
+
+/** Strict interior/overlap check between an axis-aligned segment and an obstacle rectangle */
+function axisSegmentHitsObstacle(a: Point, b: Point, obs: Bounds): boolean {
+  const minX = Math.min(a.x, b.x);
+  const maxX = Math.max(a.x, b.x);
+  const minY = Math.min(a.y, b.y);
+  const maxY = Math.max(a.y, b.y);
+  // Strict inequality with small epsilon so tangent clearance lines outside the body remain passable
+  return maxX > obs.minX + 1 && minX < obs.maxX - 1 && maxY > obs.minY + 1 && minY < obs.maxY - 1;
+}
+
+function polylineHitsAnyObstacle(points: Point[], obstacles: Bounds[]): boolean {
+  for (let i = 0; i < points.length - 1; i++) {
+    for (const obs of obstacles) {
+      if (axisSegmentHitsObstacle(points[i], points[i + 1], obs)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Optional lead-out cell immediately outside a component pin so A* can exit/enter cleanly */
+function getPinLeadOutPoint(
+  components: CircuitComponent[],
+  pinRef: PinRef | null | undefined,
+  step: number
+): Point | null {
+  if (!pinRef) return null;
+  const comp = components.find((c) => c.id === pinRef.componentId);
+  if (!comp) return null;
+  const pin = getComponentPins(comp).find((p) => p.id === pinRef.pinId);
+  if (!pin || !pin.side) return null;
+  const pos = resolvePinPosition(components, pinRef.componentId, pinRef.pinId);
+  if (!pos) return null;
+
+  const localDir: Point =
+    pin.side === 'left'
+      ? { x: -step, y: 0 }
+      : pin.side === 'right'
+        ? { x: step, y: 0 }
+        : pin.side === 'top'
+          ? { x: 0, y: -step }
+          : { x: 0, y: step };
+  const worldDir = rotatePoint(localDir, comp.rotation);
+  return { x: pos.x + worldDir.x, y: pos.y + worldDir.y };
+}
+
+/** Extract all polyline segments of existing wires for overlap avoidance & trimming */
+interface WireSeg {
+  wireId: string;
+  a: Point;
+  b: Point;
+}
+
+function collectWireSegments(wires: Wire[], components: CircuitComponent[]): WireSeg[] {
+  const segs: WireSeg[] = [];
+  for (const w of wires) {
+    const pts = getWirePolyline(w, components);
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (!pointsEqual(pts[i], pts[i + 1])) {
+        segs.push({ wireId: w.id, a: pts[i], b: pts[i + 1] });
+      }
+    }
+  }
+  return segs;
+}
+
+/**
+ * Check if two axis-aligned segments are collinear and share a positive-length overlap (> 1px).
+ * Perpendicular crossings (+) return false — only parallel overlapping tracks return true.
+ */
+function axisSegmentsOverlapParallel(a1: Point, a2: Point, b1: Point, b2: Point): boolean {
+  const aHoriz = Math.abs(a1.y - a2.y) <= EPS;
+  const aVert = Math.abs(a1.x - a2.x) <= EPS;
+  const bHoriz = Math.abs(b1.y - b2.y) <= EPS;
+  const bVert = Math.abs(b1.x - b2.x) <= EPS;
+
+  if (aHoriz && bHoriz && Math.abs(a1.y - b1.y) <= 1.5) {
+    const overlap =
+      Math.min(Math.max(a1.x, a2.x), Math.max(b1.x, b2.x)) -
+      Math.max(Math.min(a1.x, a2.x), Math.min(b1.x, b2.x));
+    return overlap > 1;
+  }
+  if (aVert && bVert && Math.abs(a1.x - b1.x) <= 1.5) {
+    const overlap =
+      Math.min(Math.max(a1.y, a2.y), Math.max(b1.y, b2.y)) -
+      Math.max(Math.min(a1.y, a2.y), Math.min(b1.y, b2.y));
+    return overlap > 1;
+  }
+  return false;
+}
+
+function segmentOverlapsAnyWire(a: Point, b: Point, segs: WireSeg[]): boolean {
+  for (const s of segs) {
+    if (axisSegmentsOverlapParallel(a, b, s.a, s.b)) return true;
+  }
+  return false;
+}
+
+function polylineOverlapsAnyWire(points: Point[], segs: WireSeg[]): boolean {
+  for (let i = 0; i < points.length - 1; i++) {
+    if (segmentOverlapsAnyWire(points[i], points[i + 1], segs)) return true;
+  }
+  return false;
+}
+
+/** Check if segment (a, b) is completely contained inside an existing collinear wire segment */
+function isSegmentCoveredByExistingWire(a: Point, b: Point, segs: WireSeg[]): boolean {
+  const aHoriz = Math.abs(a.y - b.y) <= EPS;
+  const aVert = Math.abs(a.x - b.x) <= EPS;
+  if (!aHoriz && !aVert) return false;
+
+  for (const s of segs) {
+    if (aHoriz && Math.abs(s.a.y - s.b.y) <= EPS && Math.abs(a.y - s.a.y) <= 1.5) {
+      const sMin = Math.min(s.a.x, s.b.x) - 1;
+      const sMax = Math.max(s.a.x, s.b.x) + 1;
+      if (Math.min(a.x, b.x) >= sMin && Math.max(a.x, b.x) <= sMax) return true;
+    }
+    if (aVert && Math.abs(s.a.x - s.b.x) <= EPS && Math.abs(a.x - s.a.x) <= 1.5) {
+      const sMin = Math.min(s.a.y, s.b.y) - 1;
+      const sMax = Math.max(s.a.y, s.b.y) + 1;
+      if (Math.min(a.y, b.y) >= sMin && Math.max(a.y, b.y) <= sMax) return true;
+    }
+  }
+  return false;
+}
+
+/** Find the first intersection point (closest to `a`) where segment `a->b` touches `targetWireId` */
+function findFirstContactOnWire(
+  a: Point,
+  b: Point,
+  targetWireId: string,
+  segs: WireSeg[]
+): Point | null {
+  let bestPt: Point | null = null;
+  let bestDist = Infinity;
+
+  const dx1 = b.x - a.x;
+  const dy1 = b.y - a.y;
+
+  for (const s of segs) {
+    if (s.wireId !== targetWireId) continue;
+
+    // 1. Check if `b` itself lies on this segment
+    if (isPointOnSegment(b, s.a, s.b, 1.5)) {
+      const d = Math.hypot(b.x - a.x, b.y - a.y);
+      if (d > EPS && d < bestDist) {
+        bestDist = d;
+        bestPt = b;
+      }
+    }
+
+    // 2. Check perpendicular intersection OR collinear first-contact endpoint between `a->b` and `s.a->s.b`
+    const dx2 = s.b.x - s.a.x;
+    const dy2 = s.b.y - s.a.y;
+    const denom = dx1 * dy2 - dy1 * dx2;
+    if (Math.abs(denom) > 1e-6) {
+      const t = ((s.a.x - a.x) * dy2 - (s.a.y - a.y) * dx2) / denom;
+      const u = ((s.a.x - a.x) * dy1 - (s.a.y - a.y) * dx1) / denom;
+      if (t > 1e-4 && t <= 1 + 1e-4 && u >= -1e-4 && u <= 1 + 1e-4) {
+        const ix = Math.round(a.x + t * dx1);
+        const iy = Math.round(a.y + t * dy1);
+        const d = Math.hypot(ix - a.x, iy - a.y);
+        if (d > EPS && d < bestDist) {
+          bestDist = d;
+          bestPt = { x: ix, y: iy };
+        }
+      }
+    } else if (axisSegmentsOverlapParallel(a, b, s.a, s.b)) {
+      // Collinear overlap: trim at the first endpoint of the existing segment encountered from `a`
+      for (const ep of [s.a, s.b]) {
+        if (isPointOnSegment(ep, a, b, 1.5)) {
+          const d = Math.hypot(ep.x - a.x, ep.y - a.y);
+          if (d > EPS && d < bestDist) {
+            bestDist = d;
+            bestPt = ep;
+          }
+        }
+      }
+    }
+  }
+  return bestPt;
+}
+
+/**
+ * Trim redundant parallel overlaps with existing wires at both ends of a newly drafted polyline:
+ * 1. Leading trim: if starting on an existing wire (`fromPin == null`) and the first segment slides
+ *    collinearly along that wire before branching off, drop the overlapping lead so the wire starts
+ *    at the true perpendicular T-branch root.
+ * 2. Trailing trim: if ending on an existing wire (`toPin == null`), truncate at the first contact
+ *    point on that wire (and strip any trailing collinear overlap) so the T-junction dot lands
+ *    precisely at the clean perpendicular contact point instead of sliding 1+ grid along the wire.
+ */
+export function trimWirePolylineAgainstExisting(
+  rawPoints: Point[],
+  wires: Wire[],
+  components: CircuitComponent[],
+  options?: { fromPin?: PinRef | null; toPin?: PinRef | null }
+): Point[] {
+  const pts = simplifyOrthogonalPolyline(rawPoints);
+  if (pts.length < 2 || wires.length === 0) return pts;
+
+  const segs = collectWireSegments(wires, components);
+  let trimmed = [...pts];
+
+  // 1. Leading parallel-overlap trim (only when starting on an existing wire, not a component pin)
+  if (!options?.fromPin) {
+    while (
+      trimmed.length >= 3 &&
+      isSegmentCoveredByExistingWire(trimmed[0], trimmed[1], segs)
+    ) {
+      trimmed.shift();
+    }
+  }
+
+  // 2. Trailing overlap / first-contact trim (only when terminating on an existing wire, not a pin)
+  if (!options?.toPin && trimmed.length >= 2) {
+    const endPt = trimmed[trimmed.length - 1];
+    const targetWire = findWireAtPoint(wires, components, endPt, 2);
+
+    if (targetWire) {
+      // First, strip any trailing segments that slide collinearly along an existing wire
+      while (
+        trimmed.length >= 3 &&
+        isSegmentCoveredByExistingWire(
+          trimmed[trimmed.length - 2],
+          trimmed[trimmed.length - 1],
+          segs
+        )
+      ) {
+        trimmed.pop();
+      }
+
+      // Second, walk forward from the start and truncate at the first point where the wire
+      // contacts `targetWire` (skipping trimmed[0] itself if it started on `targetWire`)
+      for (let i = 0; i < trimmed.length - 1; i++) {
+        const contact = findFirstContactOnWire(
+          trimmed[i],
+          trimmed[i + 1],
+          targetWire.id,
+          segs
+        );
+        if (contact && !pointsEqual(contact, trimmed[0])) {
+          trimmed = [...trimmed.slice(0, i + 1), contact];
+          break;
+        }
+      }
+    }
+  }
+
+  return simplifyOrthogonalPolyline(trimmed);
+}
+
+/**
+ * Grid-based Orthogonal A* router with component body obstacle avoidance,
+ * parallel wire overlap penalty, and bend penalty.
+ * - Fast path: if the simple 1-bend L-route avoids all obstacles AND parallel wire overlaps, returns immediately.
+ * - Otherwise runs bounded A* on the active grid (penalizing 90° turns and parallel wire overlap)
+ *   to route cleanly around FFs, logic gates, resistors, etc.
+ * Returns the intermediate vertices + `to` (excluding `from`), matching `computeOrthogonalSegment`.
+ */
+export function routeOrthogonalAStar(
+  from: Point,
+  to: Point,
+  components: CircuitComponent[],
+  options?: {
+    wires?: Wire[];
+    gridSize?: number;
+    preferHorizontalFirst?: boolean;
+    fromPin?: PinRef | null;
+    toPin?: PinRef | null;
+  }
+): Point[] {
+  if (pointsEqual(from, to)) return [];
+
+  const gridSize = options?.gridSize ?? GRID_SIZE;
+  const preferHorizontal = options?.preferHorizontalFirst ?? true;
+  const obstacles = getComponentObstacleRects(components);
+  const wireSegs = options?.wires ? collectWireSegments(options.wires, components) : [];
+
+  // Fast path 0: If `from` and `to` are already axis-aligned and free of component obstacles,
+  // ALWAYS go straight (prevents U-shaped detours when both points sit on the same existing wire).
+  const isStraight =
+    Math.abs(from.x - to.x) <= EPS || Math.abs(from.y - to.y) <= EPS;
+  if (isStraight && (obstacles.length === 0 || !polylineHitsAnyObstacle([from, to], obstacles))) {
+    return [to];
+  }
+
+  const lPrimary = computeOrthogonalSegment(from, to, preferHorizontal);
+  const primaryHitsObs =
+    obstacles.length > 0 && polylineHitsAnyObstacle([from, ...lPrimary], obstacles);
+  const primaryOverlapsWire =
+    wireSegs.length > 0 && polylineOverlapsAnyWire([from, ...lPrimary], wireSegs);
+
+  if (!primaryHitsObs && !primaryOverlapsWire) {
+    return lPrimary;
+  }
+
+  const lAlt = computeOrthogonalSegment(from, to, !preferHorizontal);
+  const altHitsObs =
+    obstacles.length > 0 && polylineHitsAnyObstacle([from, ...lAlt], obstacles);
+  const altOverlapsWire =
+    wireSegs.length > 0 && polylineOverlapsAnyWire([from, ...lAlt], wireSegs);
+
+  if (!altHitsObs && !altOverlapsWire) {
+    return lAlt;
+  }
+
+  // If neither L-route hits a component obstacle (only wire overlap), prefer the clean 1-bend L-route
+  // over adding a multi-bend crank detour around an existing wire.
+  if (!primaryHitsObs) return lPrimary;
+  if (!altHitsObs) return lAlt;
+
+  // Choose an effective step size that keeps A* fast even across wide spans on 5px grid
+  const dist = Math.abs(to.x - from.x) + Math.abs(to.y - from.y);
+  const step = dist > 900 && gridSize < 20 ? 20 : dist > 450 && gridSize < 10 ? 10 : gridSize;
+
+  const sx = Math.round(snapToGrid(from.x, step) / step);
+  const sy = Math.round(snapToGrid(from.y, step) / step);
+  const gx = Math.round(snapToGrid(to.x, step) / step);
+  const gy = Math.round(snapToGrid(to.y, step) / step);
+
+  if (sx === gx && sy === gy) {
+    return [to];
+  }
+
+  // Corridor search bounds padded around start, goal, and intersecting obstacles
+  const padCells = Math.max(8, Math.ceil(160 / step));
+  let minGX = Math.min(sx, gx) - padCells;
+  let maxGX = Math.max(sx, gx) + padCells;
+  let minGY = Math.min(sy, gy) - padCells;
+  let maxGY = Math.max(sy, gy) + padCells;
+
+  const activeObstacles: Bounds[] = [];
+  for (const obs of obstacles) {
+    const oMinX = Math.floor(obs.minX / step);
+    const oMaxX = Math.ceil(obs.maxX / step);
+    const oMinY = Math.floor(obs.minY / step);
+    const oMaxY = Math.ceil(obs.maxY / step);
+    if (oMaxX >= minGX && oMinX <= maxGX && oMaxY >= minGY && oMinY <= maxGY) {
+      activeObstacles.push(obs);
+      minGX = Math.min(minGX, oMinX - 3);
+      maxGX = Math.max(maxGX, oMaxX + 3);
+      minGY = Math.min(minGY, oMinY - 3);
+      maxGY = Math.max(maxGY, oMaxY + 3);
+    }
+  }
+
+  // Explicitly allow start, goal, and their 1-step pin lead-out cells
+  const allowedCells = new Set<string>([`${sx},${sy}`, `${gx},${gy}`]);
+  const fromLead = getPinLeadOutPoint(components, options?.fromPin, step);
+  if (fromLead) {
+    allowedCells.add(`${Math.round(fromLead.x / step)},${Math.round(fromLead.y / step)}`);
+  }
+  const toLead = getPinLeadOutPoint(components, options?.toPin, step);
+  if (toLead) {
+    allowedCells.add(`${Math.round(toLead.x / step)},${Math.round(toLead.y / step)}`);
+  }
+
+  const isCellBlocked = (cx: number, cy: number): boolean => {
+    if (allowedCells.has(`${cx},${cy}`)) return false;
+    const wx = cx * step;
+    const wy = cy * step;
+    for (const obs of activeObstacles) {
+      if (wx > obs.minX + 1 && wx < obs.maxX - 1 && wy > obs.minY + 1 && wy < obs.maxY - 1) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // dir: 0 = start, 1 = horizontal, 2 = vertical
+  interface AStarNode {
+    x: number;
+    y: number;
+    dir: 0 | 1 | 2;
+    g: number;
+    f: number;
+    key: string;
+  }
+
+  const TURN_PENALTY = 1.6;
+  // Gentle tie-breaker penalty (smaller than a 2-bend crank detour) so A* prefers non-overlapping
+  // routes without ever inventing U-shaped detours.
+  const WIRE_OVERLAP_PENALTY = 2.2;
+  const MAX_EXPANSIONS = 3500;
+  const startKey = `${sx},${sy},0`;
+  const gScore = new Map<string, number>([[startKey, 0]]);
+  const cameFrom = new Map<string, { prevKey: string; x: number; y: number }>();
+
+  // Binary min-heap for O(log N) priority queue
+  const heap: AStarNode[] = [
+    {
+      x: sx,
+      y: sy,
+      dir: 0,
+      g: 0,
+      f: Math.abs(gx - sx) + Math.abs(gy - sy),
+      key: startKey,
+    },
+  ];
+
+  const pushHeap = (node: AStarNode) => {
+    heap.push(node);
+    let idx = heap.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (heap[parent].f <= heap[idx].f) break;
+      const tmp = heap[parent];
+      heap[parent] = heap[idx];
+      heap[idx] = tmp;
+      idx = parent;
+    }
+  };
+
+  const popHeap = (): AStarNode | undefined => {
+    if (heap.length === 0) return undefined;
+    const top = heap[0];
+    const last = heap.pop()!;
+    if (heap.length > 0) {
+      heap[0] = last;
+      let idx = 0;
+      const len = heap.length;
+      while (true) {
+        const left = idx * 2 + 1;
+        const right = left + 1;
+        let smallest = idx;
+        if (left < len && heap[left].f < heap[smallest].f) smallest = left;
+        if (right < len && heap[right].f < heap[smallest].f) smallest = right;
+        if (smallest === idx) break;
+        const tmp = heap[idx];
+        heap[idx] = heap[smallest];
+        heap[smallest] = tmp;
+        idx = smallest;
+      }
+    }
+    return top;
+  };
+
+  const dirs: Array<{ dx: number; dy: number; dir: 1 | 2 }> = preferHorizontal
+    ? [
+        { dx: 1, dy: 0, dir: 1 },
+        { dx: -1, dy: 0, dir: 1 },
+        { dx: 0, dy: 1, dir: 2 },
+        { dx: 0, dy: -1, dir: 2 },
+      ]
+    : [
+        { dx: 0, dy: 1, dir: 2 },
+        { dx: 0, dy: -1, dir: 2 },
+        { dx: 1, dy: 0, dir: 1 },
+        { dx: -1, dy: 0, dir: 1 },
+      ];
+
+  let expansions = 0;
+  let goalKey: string | null = null;
+
+  while (heap.length > 0 && expansions < MAX_EXPANSIONS) {
+    const curr = popHeap()!;
+    if (curr.g > (gScore.get(curr.key) ?? Infinity)) continue;
+    expansions++;
+
+    if (curr.x === gx && curr.y === gy) {
+      goalKey = curr.key;
+      break;
+    }
+
+    for (const d of dirs) {
+      const nx = curr.x + d.dx;
+      const ny = curr.y + d.dy;
+      if (nx < minGX || nx > maxGX || ny < minGY || ny > maxGY) continue;
+      if (isCellBlocked(nx, ny)) continue;
+
+      const turnCost = curr.dir !== 0 && curr.dir !== d.dir ? TURN_PENALTY : 0;
+      const initialBias =
+        curr.dir === 0 && ((preferHorizontal && d.dir === 2) || (!preferHorizontal && d.dir === 1))
+          ? 0.25
+          : 0;
+      // Heavy penalty for sliding collinearly on top of an existing wire segment
+      // (exempting the final step into the goal only if goal itself lies on a wire)
+      const isFinalStep = nx === gx && ny === gy;
+      const overlapCost =
+        wireSegs.length > 0 &&
+        !isFinalStep &&
+        segmentOverlapsAnyWire(
+          { x: curr.x * step, y: curr.y * step },
+          { x: nx * step, y: ny * step },
+          wireSegs
+        )
+          ? WIRE_OVERLAP_PENALTY
+          : 0;
+      const tentativeG = curr.g + 1 + turnCost + initialBias + overlapCost;
+      const nextKey = `${nx},${ny},${d.dir}`;
+
+      if (tentativeG < (gScore.get(nextKey) ?? Infinity)) {
+        gScore.set(nextKey, tentativeG);
+        cameFrom.set(nextKey, { prevKey: curr.key, x: curr.x, y: curr.y });
+        const h = Math.abs(gx - nx) + Math.abs(gy - ny);
+        pushHeap({
+          x: nx,
+          y: ny,
+          dir: d.dir,
+          g: tentativeG,
+          f: tentativeG + h,
+          key: nextKey,
+        });
+      }
+    }
+  }
+
+  if (!goalKey) {
+    return lPrimary;
+  }
+
+  // Reconstruct grid path and simplify to corner vertices
+  const rawPts: Point[] = [{ x: to.x, y: to.y }];
+  let traceKey: string | undefined = goalKey;
+  while (traceKey) {
+    const stepPrev = cameFrom.get(traceKey);
+    if (!stepPrev) break;
+    rawPts.push({ x: stepPrev.x * step, y: stepPrev.y * step });
+    traceKey = stepPrev.prevKey;
+  }
+  rawPts.reverse();
+  rawPts[0] = { x: from.x, y: from.y };
+  rawPts[rawPts.length - 1] = { x: to.x, y: to.y };
+
+  const simplified = simplifyOrthogonalPolyline(rawPts);
+  // Return all points after `from` (corners + `to`)
+  return simplified.slice(1);
+}
+
+/**
+ * Compute the next segment points from `prev` to `target` in either orthogonal
+ * (A* obstacle-avoidance when components are provided, else L-shape) or diagonal mode.
  */
 export function computeDraftSegmentPoints(
   prev: Point,
   target: Point,
   diagonal: boolean,
-  preferHorizontalFirst: boolean = true
+  preferHorizontalFirst: boolean = true,
+  routingContext?: {
+    components: CircuitComponent[];
+    wires?: Wire[];
+    gridSize?: number;
+    fromPin?: PinRef | null;
+    toPin?: PinRef | null;
+  }
 ): Point[] {
   if (diagonal) {
     return pointsEqual(prev, target) ? [] : [target];
+  }
+  if (routingContext && (routingContext.components.length > 0 || (routingContext.wires?.length ?? 0) > 0)) {
+    return routeOrthogonalAStar(prev, target, routingContext.components, {
+      wires: routingContext.wires,
+      gridSize: routingContext.gridSize,
+      preferHorizontalFirst,
+      fromPin: routingContext.fromPin,
+      toPin: routingContext.toPin,
+    });
   }
   return computeOrthogonalSegment(prev, target, preferHorizontalFirst);
 }
@@ -202,7 +856,212 @@ export function findWireAtPoint(
   return null;
 }
 
+/**
+ * Project a world point onto the nearest existing wire segment and snap along the segment
+ * to `gridSize`. When `anchorPoint` (start or last waypoint of an active wire draft) is given,
+ * if a straight horizontal/vertical line from `anchorPoint` hits that wire segment within
+ * 1–2 grids of the cursor (and without hitting component obstacles), automatically snaps to
+ * the exact perpendicular T-intersection so no crank/step is created.
+ */
+export function findSnappedPointOnWire(
+  wires: Wire[],
+  components: CircuitComponent[],
+  worldPoint: Point,
+  gridSize: number = GRID_SIZE,
+  tolerance: number = 8,
+  anchorPoint?: Point | null
+): { wire: Wire; point: Point } | null {
+  let best: {
+    wire: Wire;
+    point: Point;
+    segA: Point;
+    segB: Point;
+    dist: number;
+  } | null = null;
+
+  for (const wire of wires) {
+    const pts = getWirePolyline(wire, components);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const lenSq = dx * dx + dy * dy;
+      if (lenSq < 1e-6) continue;
+
+      const t = Math.max(
+        0,
+        Math.min(1, ((worldPoint.x - a.x) * dx + (worldPoint.y - a.y) * dy) / lenSq)
+      );
+      const projX = a.x + t * dx;
+      const projY = a.y + t * dy;
+      const dist = Math.hypot(worldPoint.x - projX, worldPoint.y - projY);
+      if (dist > tolerance) continue;
+
+      // Snap along the segment axis while keeping the perpendicular coordinate exact
+      let snappedPt: Point;
+      if (Math.abs(dy) <= EPS) {
+        const minX = Math.min(a.x, b.x);
+        const maxX = Math.max(a.x, b.x);
+        snappedPt = {
+          x: Math.max(minX, Math.min(maxX, snapToGrid(projX, gridSize))),
+          y: a.y,
+        };
+      } else if (Math.abs(dx) <= EPS) {
+        const minY = Math.min(a.y, b.y);
+        const maxY = Math.max(a.y, b.y);
+        snappedPt = {
+          x: a.x,
+          y: Math.max(minY, Math.min(maxY, snapToGrid(projY, gridSize))),
+        };
+      } else {
+        snappedPt = { x: Math.round(projX), y: Math.round(projY) };
+      }
+
+      if (!best || dist < best.dist) {
+        best = { wire, point: snappedPt, segA: a, segB: b, dist };
+      }
+    }
+  }
+
+  if (!best) return null;
+
+  // Straight perpendicular T-snap: eliminate 1–2 grid cranks when a direct orthogonal line
+  // from `anchorPoint` meets the hovered wire segment cleanly without hitting obstacles.
+  if (anchorPoint) {
+    const straightSnapTolerance = Math.max(40, gridSize * 2);
+    const { segA, segB } = best;
+    const isVertSeg = Math.abs(segA.x - segB.x) <= EPS;
+    const isHorizSeg = Math.abs(segA.y - segB.y) <= EPS;
+
+    if (isVertSeg && Math.abs(anchorPoint.x - segA.x) > EPS) {
+      const minY = Math.min(segA.y, segB.y);
+      const maxY = Math.max(segA.y, segB.y);
+      if (
+        anchorPoint.y >= minY - EPS &&
+        anchorPoint.y <= maxY + EPS &&
+        Math.abs(best.point.y - anchorPoint.y) <= straightSnapTolerance
+      ) {
+        const straightTarget: Point = { x: segA.x, y: anchorPoint.y };
+        const obstacles = getComponentObstacleRects(components);
+        if (!polylineHitsAnyObstacle([anchorPoint, straightTarget], obstacles)) {
+          return { wire: best.wire, point: straightTarget };
+        }
+      }
+    } else if (isHorizSeg && Math.abs(anchorPoint.y - segA.y) > EPS) {
+      const minX = Math.min(segA.x, segB.x);
+      const maxX = Math.max(segA.x, segB.x);
+      if (
+        anchorPoint.x >= minX - EPS &&
+        anchorPoint.x <= maxX + EPS &&
+        Math.abs(best.point.x - anchorPoint.x) <= straightSnapTolerance
+      ) {
+        const straightTarget: Point = { x: anchorPoint.x, y: segA.y };
+        const obstacles = getComponentObstacleRects(components);
+        if (!polylineHitsAnyObstacle([anchorPoint, straightTarget], obstacles)) {
+          return { wire: best.wire, point: straightTarget };
+        }
+      }
+    }
+  }
+
+  return { wire: best.wire, point: best.point };
+}
+
+/**
+ * When a wire starts on an existing wire segment (`fromPin == null`) with no intermediate waypoints
+ * and connects directly to a target point (e.g. a pin) within 1–2 grids of perpendicular alignment,
+ * slide the branch root along the existing wire so it connects as a straight crank-free line.
+ */
+export function alignWireStartForStraightT(
+  fromPoint: Point,
+  targetPoint: Point,
+  wires: Wire[],
+  components: CircuitComponent[],
+  gridSize: number = GRID_SIZE
+): Point {
+  const straightSnapTolerance = Math.max(40, gridSize * 2);
+  const obstacles = getComponentObstacleRects(components);
+
+  for (const wire of wires) {
+    const pts = getWirePolyline(wire, components);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (!isPointOnSegment(fromPoint, a, b, 1.5)) continue;
+
+      const isVertSeg = Math.abs(a.x - b.x) <= EPS;
+      const isHorizSeg = Math.abs(a.y - b.y) <= EPS;
+
+      if (isVertSeg && Math.abs(targetPoint.x - a.x) > EPS) {
+        const minY = Math.min(a.y, b.y);
+        const maxY = Math.max(a.y, b.y);
+        if (
+          targetPoint.y >= minY - EPS &&
+          targetPoint.y <= maxY + EPS &&
+          Math.abs(fromPoint.y - targetPoint.y) <= straightSnapTolerance
+        ) {
+          const aligned: Point = { x: a.x, y: targetPoint.y };
+          if (!polylineHitsAnyObstacle([aligned, targetPoint], obstacles)) {
+            return aligned;
+          }
+        }
+      } else if (isHorizSeg && Math.abs(targetPoint.y - a.y) > EPS) {
+        const minX = Math.min(a.x, b.x);
+        const maxX = Math.max(a.x, b.x);
+        if (
+          targetPoint.x >= minX - EPS &&
+          targetPoint.x <= maxX + EPS &&
+          Math.abs(fromPoint.x - targetPoint.x) <= straightSnapTolerance
+        ) {
+          const aligned: Point = { x: targetPoint.x, y: a.y };
+          if (!polylineHitsAnyObstacle([aligned, targetPoint], obstacles)) {
+            return aligned;
+          }
+        }
+      }
+    }
+  }
+  return fromPoint;
+}
+
+/**
+ * Check whether a candidate point lies strictly on the interior of any existing wire
+ * (excluding both endpoints of that wire) — used for live T-junction black dot preview.
+ */
+export function isPointOnExistingWireInterior(
+  point: Point,
+  wires: Wire[],
+  components: CircuitComponent[]
+): boolean {
+  for (const wire of wires) {
+    const pts = getWirePolyline(wire, components);
+    if (pts.length < 2) continue;
+    const wireStart = pts[0];
+    const wireEnd = pts[pts.length - 1];
+    if (pointsEqual(point, wireStart) || pointsEqual(point, wireEnd)) continue;
+
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (isPointStrictlyOnSegment(point, pts[i], pts[i + 1])) {
+        return true;
+      }
+    }
+    for (let i = 1; i < pts.length - 1; i++) {
+      if (pointsEqual(point, pts[i])) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export interface JunctionInfo {
+  point: Point;
+  wireIds: string[];
+  isManual?: boolean;
+}
+
+export interface WireCrossingInfo {
   point: Point;
   wireIds: string[];
 }
@@ -243,96 +1102,280 @@ export function wireIntersectsBounds(
   return false;
 }
 
+/** Quantize an outgoing ray direction (dx, dy) into a 5-degree bucket in [0, 360) */
+function directionBucket(dx: number, dy: number): number {
+  const deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+  const normalized = ((deg % 360) + 360) % 360;
+  return Math.round(normalized / 5) % 72;
+}
+
 /**
- * Automatically detect T-junctions and 3+ way wire junctions, along with
- * the wire IDs participating in each junction (used for selection-only export).
- *
- * A black dot (●) is placed at coordinate P when:
- * 1. An endpoint of one wire lies strictly along the interior of another wire's segment (T-junction), OR
- * 2. Three or more wire endpoints meet at the exact same coordinate.
- *
- * Simple 2-wire orthogonal crossings (where neither wire terminates at the intersection)
- * do NOT get a junction dot, following standard schematic conventions.
+ * Build a map of coordinate key ("x,y") -> set of inward direction buckets for every component pin tip.
+ * Each pin tip contributes 1 ray pointing from the pin tip inward toward its component body
+ * (rotated by the component's rotation).
  */
-export function computeJunctionPoints(
+function collectComponentPinRays(
+  components: CircuitComponent[]
+): Map<string, { point: Point; directions: Set<number> }> {
+  const map = new Map<string, { point: Point; directions: Set<number> }>();
+
+  for (const comp of components) {
+    const pins = getComponentPins(comp);
+    for (const pin of pins) {
+      if (!pin.side) continue;
+      const absPt = getAbsolutePinPosition(comp, pin);
+      const isCustomICInner = comp.type === 'custom_ic' && pin.id.endsWith('_in');
+
+      // Direction from pin tip inward into the component body (or pin box for custom_ic)
+      let localInward: Point;
+      if (pin.side === 'left') {
+        localInward = isCustomICInner ? { x: -1, y: 0 } : { x: 1, y: 0 };
+      } else if (pin.side === 'right') {
+        localInward = isCustomICInner ? { x: 1, y: 0 } : { x: -1, y: 0 };
+      } else if (pin.side === 'top') {
+        localInward = isCustomICInner ? { x: 0, y: -1 } : { x: 0, y: 1 };
+      } else {
+        localInward = isCustomICInner ? { x: 0, y: 1 } : { x: 0, y: -1 };
+      }
+
+      const worldInward = rotatePoint(localInward, comp.rotation);
+      const bucket = directionBucket(worldInward.x, worldInward.y);
+      const key = `${Math.round(absPt.x)},${Math.round(absPt.y)}`;
+      let entry = map.get(key);
+      if (!entry) {
+        entry = {
+          point: { x: Math.round(absPt.x), y: Math.round(absPt.y) },
+          directions: new Set<number>(),
+        };
+        map.set(key, entry);
+      }
+      entry.directions.add(bucket);
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Count the number of distinct outgoing directions radiating from `point`
+ * across all wire segments AND any component pin located at `point`.
+ * - Pin + 1 wire = 2 directions -> NO dot
+ * - Pin + passing wire (2 wire dirs) or 2 wires = 3+ directions -> YES dot
+ * - Straight collinear wire continuation (2 dirs, no pin) = 2 directions -> NO dot
+ * - Simple L-bend (2 dirs, no pin) = 2 directions -> NO dot
+ * - True wire T-junction or 4-way branch = 3+ directions -> YES dot
+ */
+function analyzePointOutgoingDirections(
+  point: Point,
+  polylines: Array<{ wireId: string; points: Point[] }>,
+  pinRays?: Map<string, { point: Point; directions: Set<number> }>
+): { directionCount: number; wireIds: string[]; hasPin: boolean } {
+  const directions = new Set<number>();
+  const wireIds = new Set<string>();
+
+  const pinKey = `${Math.round(point.x)},${Math.round(point.y)}`;
+  const pinEntry = pinRays?.get(pinKey);
+  const hasPin = Boolean(pinEntry && pinEntry.directions.size > 0);
+  if (pinEntry) {
+    for (const dir of pinEntry.directions) {
+      directions.add(dir);
+    }
+  }
+
+  for (const poly of polylines) {
+    const pts = poly.points;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (pointsEqual(a, b)) continue;
+
+      if (pointsEqual(point, a, 1)) {
+        directions.add(directionBucket(b.x - a.x, b.y - a.y));
+        wireIds.add(poly.wireId);
+      } else if (pointsEqual(point, b, 1)) {
+        directions.add(directionBucket(a.x - b.x, a.y - b.y));
+        wireIds.add(poly.wireId);
+      } else if (isPointStrictlyOnSegment(point, a, b)) {
+        // Point splits segment a-b in the middle -> both opposite directions radiate out
+        directions.add(directionBucket(a.x - point.x, a.y - point.y));
+        directions.add(directionBucket(b.x - point.x, b.y - point.y));
+        wireIds.add(poly.wireId);
+      }
+    }
+  }
+
+  return {
+    directionCount: directions.size,
+    wireIds: Array.from(wireIds),
+    hasPin,
+  };
+}
+
+/**
+ * Check whether `point` (an endpoint of a wire currently being drafted) will form
+ * a genuine 3+ direction junction when combined with all existing wires and component pins.
+ * Used for live black dot (●) preview while drafting.
+ */
+export function isDraftPointThreeWayJunction(
+  point: Point,
+  draftPolyline: Point[],
   wires: Wire[],
   components: CircuitComponent[]
-): JunctionInfo[] {
+): boolean {
+  if (draftPolyline.length < 2) return false;
+  const polylines = [
+    ...wires.map((w) => ({
+      wireId: w.id,
+      points: getWirePolyline(w, components),
+    })),
+    { wireId: '__draft__', points: draftPolyline },
+  ];
+  const pinRays = collectComponentPinRays(components);
+  const { directionCount, wireIds, hasPin } = analyzePointOutgoingDirections(
+    point,
+    polylines,
+    pinRays
+  );
+  // Must radiate in >= 3 distinct directions and involve an existing wire or component pin
+  return directionCount >= 3 && (hasPin || wireIds.some((id) => id !== '__draft__'));
+}
+
+/**
+ * Find all interior '+' crossing intersections between pairs of distinct wires
+ * (where two segments cross strictly in their interiors, excluding shared endpoints).
+ */
+export function findWireCrossings(
+  wires: Wire[],
+  components: CircuitComponent[]
+): WireCrossingInfo[] {
   const polylines = wires.map((w) => ({
     wireId: w.id,
     points: getWirePolyline(w, components),
   }));
 
-  const junctionMap = new Map<string, { point: Point; wireIds: Set<string> }>();
-  const addJunction = (p: Point, contributingWireIds: string[]) => {
-    const key = `${Math.round(p.x)},${Math.round(p.y)}`;
-    let entry = junctionMap.get(key);
-    if (!entry) {
-      entry = {
-        point: { x: Math.round(p.x), y: Math.round(p.y) },
-        wireIds: new Set<string>(),
-      };
-      junctionMap.set(key, entry);
-    }
-    for (const id of contributingWireIds) {
-      entry.wireIds.add(id);
-    }
-  };
+  const crossingMap = new Map<string, { point: Point; wireIds: Set<string> }>();
 
-  // 1. Track endpoint multiplicity across all wires
-  const endpointGroups = new Map<string, { point: Point; wireIds: string[] }>();
-  const allEndpoints: Array<{ wireId: string; point: Point }> = [];
+  for (let i = 0; i < polylines.length; i++) {
+    const polyA = polylines[i];
+    for (let j = i + 1; j < polylines.length; j++) {
+      const polyB = polylines[j];
 
-  for (const poly of polylines) {
-    if (poly.points.length < 2) continue;
-    const ends = [poly.points[0], poly.points[poly.points.length - 1]];
-    for (const pt of ends) {
-      allEndpoints.push({ wireId: poly.wireId, point: pt });
-      const key = `${Math.round(pt.x)},${Math.round(pt.y)}`;
-      const existing = endpointGroups.get(key);
-      if (existing) {
-        existing.wireIds.push(poly.wireId);
-      } else {
-        endpointGroups.set(key, { point: pt, wireIds: [poly.wireId] });
-      }
-    }
-  }
+      for (let sa = 0; sa < polyA.points.length - 1; sa++) {
+        const a1 = polyA.points[sa];
+        const a2 = polyA.points[sa + 1];
+        const dx1 = a2.x - a1.x;
+        const dy1 = a2.y - a1.y;
 
-  // 3 or more wire endpoints meeting at the same coordinate -> junction
-  for (const entry of endpointGroups.values()) {
-    if (entry.wireIds.length >= 3) {
-      addJunction(entry.point, entry.wireIds);
-    }
-  }
+        for (let sb = 0; sb < polyB.points.length - 1; sb++) {
+          const b1 = polyB.points[sb];
+          const b2 = polyB.points[sb + 1];
+          const dx2 = b2.x - b1.x;
+          const dy2 = b2.y - b1.y;
 
-  // 2. Endpoint of one wire landing on an interior segment (or bend corner) of another wire -> T-junction
-  for (const ep of allEndpoints) {
-    for (const poly of polylines) {
-      if (poly.wireId === ep.wireId) continue;
-      const pts = poly.points;
-      let hit = false;
-      for (let i = 0; i < pts.length - 1; i++) {
-        if (isPointStrictlyOnSegment(ep.point, pts[i], pts[i + 1])) {
-          hit = true;
-          break;
-        }
-      }
-      if (!hit) {
-        for (let i = 1; i < pts.length - 1; i++) {
-          if (pointsEqual(ep.point, pts[i])) {
-            hit = true;
-            break;
+          const denom = dx1 * dy2 - dy1 * dx2;
+          if (Math.abs(denom) <= 1e-6) continue;
+
+          const t = ((b1.x - a1.x) * dy2 - (b1.y - a1.y) * dx2) / denom;
+          const u = ((b1.x - a1.x) * dy1 - (b1.y - a1.y) * dx1) / denom;
+          // Strict interior crossing on both segments
+          if (t > 0.01 && t < 0.99 && u > 0.01 && u < 0.99) {
+            const ix = Math.round(a1.x + t * dx1);
+            const iy = Math.round(a1.y + t * dy1);
+            const key = `${ix},${iy}`;
+            let entry = crossingMap.get(key);
+            if (!entry) {
+              entry = { point: { x: ix, y: iy }, wireIds: new Set<string>() };
+              crossingMap.set(key, entry);
+            }
+            entry.wireIds.add(polyA.wireId);
+            entry.wireIds.add(polyB.wireId);
           }
         }
       }
-      if (hit) {
-        addJunction(ep.point, [ep.wireId, poly.wireId]);
-      }
     }
   }
 
-  return Array.from(junctionMap.values()).map((e) => ({
+  return Array.from(crossingMap.values()).map((e) => ({
     point: e.point,
     wireIds: Array.from(e.wireIds),
   }));
+}
+
+/**
+ * Automatically detect T-junctions and 3+ way wire/pin junctions using strict geometric
+ * outgoing-direction degree counting across all wire segments and component pin stems,
+ * PLUS any user-toggled manual junctions at '+' wire crossings.
+ *
+ * A black dot (●) is placed at coordinate P IF AND ONLY IF:
+ * 1. P is a wire endpoint OR a component pin tip touched by a wire with >= 3 distinct
+ *    outgoing directions, OR
+ * 2. P is in `manualJunctions` and >= 2 distinct wires pass through P (manual '+' junction).
+ */
+export function computeJunctionPoints(
+  wires: Wire[],
+  components: CircuitComponent[],
+  manualJunctions: Point[] = []
+): JunctionInfo[] {
+  const polylines = wires.map((w) => ({
+    wireId: w.id,
+    points: getWirePolyline(w, components),
+  }));
+  const pinRays = collectComponentPinRays(components);
+
+  // Candidate coordinates: all wire endpoints + all component pin tips
+  const candidateMap = new Map<string, Point>();
+  for (const poly of polylines) {
+    if (poly.points.length < 2) continue;
+    const startPt = poly.points[0];
+    const endPt = poly.points[poly.points.length - 1];
+    for (const pt of [startPt, endPt]) {
+      const key = `${Math.round(pt.x)},${Math.round(pt.y)}`;
+      if (!candidateMap.has(key)) {
+        candidateMap.set(key, { x: Math.round(pt.x), y: Math.round(pt.y) });
+      }
+    }
+  }
+  for (const [key, entry] of pinRays.entries()) {
+    if (!candidateMap.has(key)) {
+      candidateMap.set(key, entry.point);
+    }
+  }
+
+  const junctions: JunctionInfo[] = [];
+  const emittedKeys = new Set<string>();
+
+  for (const [key, pt] of candidateMap.entries()) {
+    const { directionCount, wireIds, hasPin } = analyzePointOutgoingDirections(
+      pt,
+      polylines,
+      pinRays
+    );
+    // At a pin tip, 1 passing wire (2 wire dirs) + 1 pin stem = 3 dirs -> junction!
+    // Away from a pin tip, require >= 2 distinct wires AND >= 3 distinct directions.
+    const minWires = hasPin ? 1 : 2;
+    if (directionCount >= 3 && wireIds.length >= minWires) {
+      junctions.push({ point: pt, wireIds });
+      emittedKeys.add(key);
+    }
+  }
+
+  // Merge user-toggled manual junctions (e.g. '+' wire crossings) if >= 2 wires still meet there
+  for (const mp of manualJunctions) {
+    const rx = Math.round(mp.x);
+    const ry = Math.round(mp.y);
+    const key = `${rx},${ry}`;
+    if (emittedKeys.has(key)) continue;
+    const pt = { x: rx, y: ry };
+    const { directionCount, wireIds } = analyzePointOutgoingDirections(
+      pt,
+      polylines,
+      pinRays
+    );
+    if (directionCount >= 3 && wireIds.length >= 2) {
+      junctions.push({ point: pt, wireIds, isManual: true });
+      emittedKeys.add(key);
+    }
+  }
+
+  return junctions;
 }

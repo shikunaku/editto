@@ -13,7 +13,12 @@ import {
   getComponentPins,
   resolveFFConfig,
 } from './geometry';
-import { getWirePolyline, isPointOnSegment, pointsEqual } from './router';
+import {
+  computeJunctionPoints,
+  getWirePolyline,
+  isPointOnSegment,
+  pointsEqual,
+} from './router';
 
 export const MAX_TRUTH_TABLE_INPUTS = 6; // 2^6 = 64 rows
 
@@ -254,7 +259,8 @@ export interface LogicEvaluationResult {
 export function evaluateLogicCircuitToTruthTable(
   selectedComponents: CircuitComponent[],
   selectedWires: Wire[],
-  allPageComponents: CircuitComponent[]
+  allPageComponents: CircuitComponent[],
+  manualJunctions: Point[] = []
 ): LogicEvaluationResult {
   const gates = selectedComponents.filter((c) => LOGIC_GATE_TYPE_SET.has(c.type));
   const flipFlops = selectedComponents.filter((c) =>
@@ -307,7 +313,8 @@ export function evaluateLogicCircuitToTruthTable(
     }
   }
 
-  // 2. Union touching wires & T-junctions
+  // 2. Union wire endpoints meeting end-to-end (collinear continuation / L-corner join)
+  //    Note: Pure '+' crossings without a junction dot (●) remain electrically insulated!
   for (let i = 0; i < wirePolys.length; i++) {
     const polyA = wirePolys[i].points;
     if (polyA.length < 2) continue;
@@ -320,24 +327,13 @@ export function evaluateLogicCircuitToTruthTable(
 
       let connected = false;
       for (const ea of endsA) {
-        for (let k = 0; k < polyB.length - 1; k++) {
-          if (isPointOnSegment(ea, polyB[k], polyB[k + 1], 2.5)) {
+        for (const eb of endsB) {
+          if (pointsEqual(ea, eb, 2.5)) {
             connected = true;
             break;
           }
         }
         if (connected) break;
-      }
-      if (!connected) {
-        for (const eb of endsB) {
-          for (let k = 0; k < polyA.length - 1; k++) {
-            if (isPointOnSegment(eb, polyA[k], polyA[k + 1], 2.5)) {
-              connected = true;
-              break;
-            }
-          }
-          if (connected) break;
-        }
       }
       if (connected) {
         dsu.union(wirePolys[i].nodeIdx, wirePolys[j].nodeIdx);
@@ -345,7 +341,29 @@ export function evaluateLogicCircuitToTruthTable(
     }
   }
 
-  // 3. Union component pins with wires
+  // 3. Union wires connected by any visual junction dot (●) — both automatic 3+ way T-junctions
+  //    and user-toggled manual '+' crossing junctions — guaranteeing 100% visual/electrical parity
+  const wireNodeById = new Map<string, number>();
+  for (const wp of wirePolys) {
+    wireNodeById.set(wp.wire.id, wp.nodeIdx);
+  }
+  const activeJunctions = computeJunctionPoints(
+    selectedWires,
+    allPageComponents,
+    manualJunctions
+  );
+  for (const junc of activeJunctions) {
+    const participatingNodes: number[] = [];
+    for (const wid of junc.wireIds) {
+      const idx = wireNodeById.get(wid);
+      if (idx !== undefined) participatingNodes.push(idx);
+    }
+    for (let k = 1; k < participatingNodes.length; k++) {
+      dsu.union(participatingNodes[0], participatingNodes[k]);
+    }
+  }
+
+  // 4. Union component pins with wires (endpoint match OR wire passing through the pin tip)
   for (const pn of pinNodes) {
     for (const wp of wirePolys) {
       const matchByRef =

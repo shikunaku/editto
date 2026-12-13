@@ -41,10 +41,12 @@ import {
 } from '../utils/projectStorage';
 import { createDefaultTruthTableData } from '../utils/logicEvaluator';
 import {
+  alignWireStartForStraightT,
   computeDraftSegmentPoints,
   getWirePolyline,
   isPointOnSegment,
   pointsEqual,
+  trimWirePolylineAgainstExisting,
 } from '../utils/router';
 
 interface HistorySnapshot {
@@ -311,6 +313,7 @@ interface CircuitStoreState {
   addWireWaypoint: (point: Point, forceDiagonal?: boolean) => void;
   finishWire: (toPin: PinRef | null, toPoint: Point, forceDiagonal?: boolean) => void;
   cancelWire: () => void;
+  toggleManualJunction: (point: Point) => void;
 
   // Custom IC & My IC Templates
   addCustomICTemplate: (template: CustomICTemplate) => void;
@@ -1555,7 +1558,18 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         }
       }
 
-      const added = computeDraftSegmentPoints(last, snapped, useDiagonal, preferHorizontal);
+      const added = computeDraftSegmentPoints(
+        last,
+        snapped,
+        useDiagonal,
+        preferHorizontal,
+        {
+          components: state.project.components,
+          wires: state.project.wires,
+          gridSize,
+          fromPin: wps.length === 0 ? state.activeWireDraft.fromPin : null,
+        }
+      );
       if (added.length === 0) return state;
 
       return {
@@ -1602,8 +1616,24 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
           ? forceDiagonal
           : state.wireRoutingMode === 'diagonal';
 
+      // When starting on an existing wire with no waypoints and finishing on a pin,
+      // align the branch root for a straight crank-free T-connection if within 1–2 grids.
+      const effectiveFromPoint =
+        !useDiagonal &&
+        !draft.fromPin &&
+        cleanedWaypoints.length === 0 &&
+        resolvedToPin
+          ? alignWireStartForStraightT(
+              draft.fromPoint,
+              resolvedToPoint,
+              state.project.wires,
+              state.project.components,
+              state.project.settings.grid.gridSize
+            )
+          : draft.fromPoint;
+
       const last =
-        cleanedWaypoints[cleanedWaypoints.length - 1] ?? draft.fromPoint;
+        cleanedWaypoints[cleanedWaypoints.length - 1] ?? effectiveFromPoint;
 
       if (!useDiagonal) {
         let preferHorizontal = true;
@@ -1611,7 +1641,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
           const prev =
             cleanedWaypoints.length >= 2
               ? cleanedWaypoints[cleanedWaypoints.length - 2]
-              : draft.fromPoint;
+              : effectiveFromPoint;
           if (Math.abs(prev.y - last.y) <= 0.5 && Math.abs(prev.x - last.x) > 0.5) {
             preferHorizontal = false;
           }
@@ -1620,21 +1650,49 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
           last,
           resolvedToPoint,
           false,
-          preferHorizontal
+          preferHorizontal,
+          {
+            components: state.project.components,
+            wires: state.project.wires,
+            gridSize: state.project.settings.grid.gridSize,
+            fromPin: cleanedWaypoints.length === 0 ? draft.fromPin : null,
+            toPin: resolvedToPin,
+          }
         );
-        // Append only the orthogonal corner (not resolvedToPoint itself)
-        if (finalSeg.length === 2) {
-          cleanedWaypoints.push(finalSeg[0]);
+        // Append all intermediate obstacle-avoidance corners (excluding resolvedToPoint itself)
+        if (finalSeg.length >= 2) {
+          cleanedWaypoints.push(...finalSeg.slice(0, -1));
         }
+      }
+
+      // Trim any redundant parallel overlap with existing wires at start/end so T-junction dots
+      // land strictly at the true perpendicular contact point
+      let finalFromPoint = effectiveFromPoint;
+      let finalToPoint = resolvedToPoint;
+      let finalWaypoints = cleanedWaypoints;
+
+      if (!useDiagonal) {
+        const trimmed = trimWirePolylineAgainstExisting(
+          [effectiveFromPoint, ...cleanedWaypoints, resolvedToPoint],
+          state.project.wires,
+          state.project.components,
+          { fromPin: draft.fromPin, toPin: resolvedToPin }
+        );
+        if (trimmed.length < 2) {
+          return { activeWireDraft: null };
+        }
+        finalFromPoint = trimmed[0];
+        finalToPoint = trimmed[trimmed.length - 1];
+        finalWaypoints = trimmed.slice(1, -1);
       }
 
       const newWire: Wire = {
         id: generateId('wire'),
         fromPin: draft.fromPin,
         toPin: resolvedToPin,
-        fromPoint: draft.fromPoint,
-        toPoint: resolvedToPoint,
-        waypoints: cleanedWaypoints,
+        fromPoint: finalFromPoint,
+        toPoint: finalToPoint,
+        waypoints: finalWaypoints,
         directSegments: true,
       };
 
@@ -1650,6 +1708,30 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
     }),
 
   cancelWire: () => set({ activeWireDraft: null }),
+
+  toggleManualJunction: (point) =>
+    set((state) => {
+      const rx = Math.round(point.x);
+      const ry = Math.round(point.y);
+      const pages = state.project.pages.map((p) => {
+        if (p.id !== state.project.activePageId) return p;
+        const existing = p.manualJunctions ?? [];
+        const exists = existing.some(
+          (mp) => Math.abs(mp.x - rx) <= 1 && Math.abs(mp.y - ry) <= 1
+        );
+        const nextManual = exists
+          ? existing.filter(
+              (mp) => !(Math.abs(mp.x - rx) <= 1 && Math.abs(mp.y - ry) <= 1)
+            )
+          : [...existing, { x: rx, y: ry }];
+        return { ...p, manualJunctions: nextManual };
+      });
+      return {
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
+        future: [],
+        project: { ...state.project, pages },
+      };
+    }),
 
   addCustomICTemplate: (template) =>
     set((state) => ({
