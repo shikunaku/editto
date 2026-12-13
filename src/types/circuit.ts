@@ -219,6 +219,8 @@ export interface Wire {
    * (supports mixed orthogonal + diagonal segments without forcing extra L-corners).
    */
   directSegments?: boolean;
+  /** True when the user explicitly drew this wire with diagonal (Shift / oblique) segments */
+  isDiagonal?: boolean;
 }
 
 /**

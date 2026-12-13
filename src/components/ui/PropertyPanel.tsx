@@ -7,6 +7,7 @@ import {
   SlidersHorizontal,
   Table2,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import { GRID_SIZE, pxToMm } from '../../constants/grid';
 import { useCircuitStore } from '../../store/useCircuitStore';
@@ -46,6 +47,7 @@ export const PropertyPanel: React.FC<PropertyPanelProps> = ({
     setSaveMyICModalOpen,
     createTruthTablePage,
     toggleManualJunction,
+    beautifyWires,
     showToast,
   } = useCircuitStore();
 
@@ -161,6 +163,24 @@ export const PropertyPanel: React.FC<PropertyPanelProps> = ({
               <Table2 className="w-3.5 h-3.5" />
               選択回路から真理値表を生成
             </button>
+
+            {selectedWires.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const count = beautifyWires(selectedWires.map((w) => w.id));
+                  if (count > 0) {
+                    showToast(`${count}本の選択配線を直角に整形しました`, 'success');
+                  } else {
+                    showToast('選択中の配線はすでに整形されています', 'info');
+                  }
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-semibold transition-colors"
+              >
+                <Wand2 className="w-3.5 h-3.5" />
+                選択配線を直角に整形
+              </button>
+            )}
 
             <button
               type="button"
@@ -726,6 +746,23 @@ export const PropertyPanel: React.FC<PropertyPanelProps> = ({
                 </div>
               );
             })()}
+            {!singleWire.isDiagonal && (
+              <button
+                type="button"
+                onClick={() => {
+                  const count = beautifyWires([singleWire.id]);
+                  if (count > 0) {
+                    showToast('配線を直角に整形しました', 'success');
+                  } else {
+                    showToast('この配線はすでに最適な直角ルートです', 'info');
+                  }
+                }}
+                className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-semibold transition-colors"
+              >
+                <Wand2 className="w-3.5 h-3.5" />
+                この配線を直角に整形
+              </button>
+            )}
             <button
               type="button"
               onClick={deleteSelection}

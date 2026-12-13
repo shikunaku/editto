@@ -14,6 +14,7 @@ import {
   Settings2,
   Trash2,
   Undo2,
+  Wand2,
 } from 'lucide-react';
 import { useCircuitStore } from '../../store/useCircuitStore';
 import { BrandLogo } from './BrandLogo';
@@ -56,8 +57,22 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
     undo,
     redo,
     updateGridSettings,
+    beautifyWires,
     clearCanvas,
+    showToast,
   } = useCircuitStore();
+
+  const activePage = project.pages.find((p) => p.id === project.activePageId);
+  const isCircuitPage = (activePage?.kind ?? 'circuit') === 'circuit';
+
+  const handleBeautifyWires = () => {
+    const count = beautifyWires();
+    if (count > 0) {
+      showToast(`${count}本の配線を直角に自動整形しました`, 'success');
+    } else {
+      showToast('整形が必要な配線はありませんでした', 'info');
+    }
+  };
 
   const { grid } = project.settings;
 
@@ -184,6 +199,18 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
           >
             <Grid className="w-4 h-4" />
           </button>
+          {isCircuitPage && (
+            <button
+              type="button"
+              onClick={handleBeautifyWires}
+              disabled={project.wires.length === 0}
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-35 disabled:hover:bg-transparent transition-colors"
+              title="配線を自動整形（選択配線がある場合は選択範囲のみ、未選択時はページ全体の非斜線ワイヤーを直角に引き直し）"
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">配線を整形</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

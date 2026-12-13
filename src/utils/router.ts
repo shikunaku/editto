@@ -15,6 +15,18 @@ export function pointsEqual(a: Point, b: Point, eps: number = EPS): boolean {
   return Math.abs(a.x - b.x) <= eps && Math.abs(a.y - b.y) <= eps;
 }
 
+/** Return true iff every consecutive segment in `points` is strictly horizontal or vertical */
+export function isPolylineStrictlyOrthogonal(points: Point[]): boolean {
+  for (let i = 0; i < points.length - 1; i++) {
+    const dx = Math.abs(points[i + 1].x - points[i].x);
+    const dy = Math.abs(points[i + 1].y - points[i].y);
+    if (dx > EPS && dy > EPS) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Produce an orthogonal (Manhattan) L-shaped connection between two points.
  * If already axis-aligned, returns [to]. Otherwise inserts one corner point.

@@ -43,9 +43,13 @@ import { createDefaultTruthTableData } from '../utils/logicEvaluator';
 import {
   alignWireStartForStraightT,
   computeDraftSegmentPoints,
+  getWireEndpoints,
   getWirePolyline,
   isPointOnSegment,
+  isPolylineStrictlyOrthogonal,
   pointsEqual,
+  routeOrthogonalAStar,
+  simplifyOrthogonalPolyline,
   trimWirePolylineAgainstExisting,
 } from '../utils/router';
 
@@ -59,6 +63,7 @@ export interface ActiveWireDraft {
   fromPin: PinRef | null;
   fromPoint: Point;
   waypoints: Point[];
+  hasDiagonal?: boolean;
 }
 
 export interface InternalClipboard {
@@ -314,6 +319,7 @@ interface CircuitStoreState {
   finishWire: (toPin: PinRef | null, toPoint: Point, forceDiagonal?: boolean) => void;
   cancelWire: () => void;
   toggleManualJunction: (point: Point) => void;
+  beautifyWires: (targetWireIds?: string[]) => number;
 
   // Custom IC & My IC Templates
   addCustomICTemplate: (template: CustomICTemplate) => void;
@@ -1164,64 +1170,71 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         // Case 2: Only one endpoint is attached to a moving component
         if (fromMoving || toMoving) {
           directlyMovedWireIds.add(wire.id);
-          const nextWaypoints = wire.waypoints.map((wp) => ({ ...wp }));
+          let nextWaypoints = wire.waypoints.map((wp) => ({ ...wp }));
           const prevPoly = prevPolylines.get(wire.id) ?? [wire.fromPoint, wire.toPoint];
           const prevFrom = prevPoly[0] ?? wire.fromPoint;
           const prevTo = prevPoly[prevPoly.length - 1] ?? wire.toPoint;
+          let resolvedNewFrom = prevFrom;
+          let resolvedNewTo = prevTo;
 
           if (fromMoving && effectiveFromPin) {
-            const newFrom =
+            resolvedNewFrom =
               resolvePinPosition(
                 nextComponents,
                 effectiveFromPin.componentId,
                 effectiveFromPin.pinId
               ) ?? { x: prevFrom.x + dx, y: prevFrom.y + dy };
 
-            if (nextWaypoints.length > 0) {
-              nextWaypoints[0] = adjustAdjacentWaypoint(prevFrom, newFrom, nextWaypoints[0]);
-            } else if (
-              wire.directSegments &&
-              ((Math.abs(prevFrom.y - prevTo.y) <= 1 && Math.abs(newFrom.y - prevTo.y) > 1) ||
-                (Math.abs(prevFrom.x - prevTo.x) <= 1 && Math.abs(newFrom.x - prevTo.x) > 1))
-            ) {
-              // Keep previously axis-aligned 2-point wire orthogonal by introducing a clean step bend
-              const midX = snapToGrid((newFrom.x + prevTo.x) / 2, gridSize);
-              const midY = snapToGrid((newFrom.y + prevTo.y) / 2, gridSize);
-              if (Math.abs(prevFrom.y - prevTo.y) <= 1) {
-                nextWaypoints.push({ x: midX, y: newFrom.y }, { x: midX, y: prevTo.y });
-              } else {
-                nextWaypoints.push({ x: newFrom.x, y: midY }, { x: prevTo.x, y: midY });
-              }
+            if (nextWaypoints.length > 0 && !wire.isDiagonal) {
+              nextWaypoints[0] = adjustAdjacentWaypoint(
+                prevFrom,
+                resolvedNewFrom,
+                nextWaypoints[0]
+              );
             }
           }
 
           if (toMoving && effectiveToPin) {
-            const newTo =
+            resolvedNewTo =
               resolvePinPosition(
                 nextComponents,
                 effectiveToPin.componentId,
                 effectiveToPin.pinId
               ) ?? { x: prevTo.x + dx, y: prevTo.y + dy };
 
-            if (nextWaypoints.length > 0) {
+            if (nextWaypoints.length > 0 && !wire.isDiagonal) {
               const lastIdx = nextWaypoints.length - 1;
               nextWaypoints[lastIdx] = adjustAdjacentWaypoint(
                 prevTo,
-                newTo,
+                resolvedNewTo,
                 nextWaypoints[lastIdx]
               );
-            } else if (
-              wire.directSegments &&
-              ((Math.abs(prevFrom.y - prevTo.y) <= 1 && Math.abs(prevFrom.y - newTo.y) > 1) ||
-                (Math.abs(prevFrom.x - prevTo.x) <= 1 && Math.abs(prevFrom.x - newTo.x) > 1))
-            ) {
-              const midX = snapToGrid((prevFrom.x + newTo.x) / 2, gridSize);
-              const midY = snapToGrid((prevFrom.y + newTo.y) / 2, gridSize);
-              if (Math.abs(prevFrom.y - prevTo.y) <= 1) {
-                nextWaypoints.push({ x: midX, y: prevFrom.y }, { x: midX, y: newTo.y });
-              } else {
-                nextWaypoints.push({ x: prevFrom.x, y: midY }, { x: newTo.x, y: midY });
-              }
+            }
+          }
+
+          // Guarantee non-diagonal wires stay strictly orthogonal (90°) while dragging:
+          // if sliding waypoints left any diagonal segment, re-route cleanly with A* obstacle avoidance.
+          if (!wire.isDiagonal) {
+            const candidate = simplifyOrthogonalPolyline([
+              resolvedNewFrom,
+              ...nextWaypoints,
+              resolvedNewTo,
+            ]);
+            if (!isPolylineStrictlyOrthogonal(candidate)) {
+              const routed = routeOrthogonalAStar(
+                resolvedNewFrom,
+                resolvedNewTo,
+                nextComponents,
+                {
+                  gridSize,
+                  fromPin: effectiveFromPin,
+                  toPin: effectiveToPin,
+                }
+              );
+              const clean = simplifyOrthogonalPolyline([resolvedNewFrom, ...routed]);
+              nextWaypoints = clean.slice(1, -1);
+            } else {
+              nextWaypoints = candidate.slice(1, -1);
             }
           }
 
@@ -1326,8 +1339,27 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
           }
         }
 
+        let finalWps = nextWaypoints;
+        if (changed && !wire.isDiagonal) {
+          const candidate = simplifyOrthogonalPolyline([
+            nextFrom,
+            ...nextWaypoints,
+            nextTo,
+          ]);
+          if (!isPolylineStrictlyOrthogonal(candidate)) {
+            const routed = routeOrthogonalAStar(nextFrom, nextTo, nextComponents, {
+              gridSize,
+              fromPin: wire.fromPin,
+              toPin: wire.toPin,
+            });
+            finalWps = simplifyOrthogonalPolyline([nextFrom, ...routed]).slice(1, -1);
+          } else {
+            finalWps = candidate.slice(1, -1);
+          }
+        }
+
         return changed
-          ? { ...wire, fromPoint: nextFrom, toPoint: nextTo, waypoints: nextWaypoints }
+          ? { ...wire, fromPoint: nextFrom, toPoint: nextTo, waypoints: finalWps }
           : wire;
       });
 
@@ -1576,6 +1608,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         activeWireDraft: {
           ...state.activeWireDraft,
           waypoints: [...wps, ...added],
+          hasDiagonal: Boolean(state.activeWireDraft.hasDiagonal || useDiagonal),
         },
       };
     }),
@@ -1686,6 +1719,8 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         finalWaypoints = trimmed.slice(1, -1);
       }
 
+      const isDiagonalWire = Boolean(draft.hasDiagonal || useDiagonal);
+
       const newWire: Wire = {
         id: generateId('wire'),
         fromPin: draft.fromPin,
@@ -1694,6 +1729,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         toPoint: finalToPoint,
         waypoints: finalWaypoints,
         directSegments: true,
+        isDiagonal: isDiagonalWire || undefined,
       };
 
       const nextWires = [...state.project.wires, newWire];
@@ -1732,6 +1768,69 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         project: { ...state.project, pages },
       };
     }),
+
+  beautifyWires: (targetWireIds) => {
+    const state = get();
+    const allWires = state.project.wires;
+    if (allWires.length === 0) return 0;
+
+    const selectedWireIds = state.selectedIds.filter((id) =>
+      allWires.some((w) => w.id === id)
+    );
+    const targetSet =
+      targetWireIds && targetWireIds.length > 0
+        ? new Set(targetWireIds)
+        : selectedWireIds.length > 0
+          ? new Set(selectedWireIds)
+          : new Set(allWires.map((w) => w.id));
+
+    const gridSize = state.project.settings.grid.gridSize;
+    const components = state.project.components;
+    let updatedCount = 0;
+
+    const nextWires = allWires.map((wire) => {
+      if (!targetSet.has(wire.id) || wire.isDiagonal) return wire;
+
+      const { start, end } = getWireEndpoints(wire, components);
+      if (pointsEqual(start, end)) return wire;
+
+      const otherWires = allWires.filter((w) => w.id !== wire.id);
+      const routed = routeOrthogonalAStar(start, end, components, {
+        wires: otherWires,
+        gridSize,
+        fromPin: wire.fromPin,
+        toPin: wire.toPin,
+      });
+      const simplified = simplifyOrthogonalPolyline([start, ...routed]);
+      if (simplified.length < 2) return wire;
+
+      const nextWaypoints = simplified.slice(1, -1);
+      const prevPoly = getWirePolyline(wire, components);
+      const sameLength = prevPoly.length === simplified.length;
+      const unchanged =
+        sameLength && prevPoly.every((p, i) => pointsEqual(p, simplified[i], 0.5));
+      if (unchanged) return wire;
+
+      updatedCount += 1;
+      return {
+        ...wire,
+        fromPoint: simplified[0],
+        toPoint: simplified[simplified.length - 1],
+        waypoints: nextWaypoints,
+        directSegments: true,
+      };
+    });
+
+    if (updatedCount === 0) return 0;
+
+    set((s) => ({
+      past: [...s.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(s.project)],
+      future: [],
+      project: withActivePageData(s.project, s.project.components, nextWires),
+    }));
+
+    return updatedCount;
+  },
 
   addCustomICTemplate: (template) =>
     set((state) => ({
