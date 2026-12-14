@@ -44,6 +44,7 @@ import {
   alignWireStartForStraightT,
   computeDraftSegmentPoints,
   computeElectricalNetIds,
+  findNearestGridPointOnPolyline,
   getWireEndpoints,
   getWirePolyline,
   isPointOnSegment,
@@ -56,10 +57,17 @@ import {
   trimWirePolylineAgainstExisting,
 } from '../utils/router';
 
-interface HistorySnapshot {
-  pages: CircuitPage[];
-  activePageId: string;
-  customICTemplates: CustomICTemplate[];
+export interface PageSnapshot {
+  components: CircuitComponent[];
+  wires: Wire[];
+  manualJunctions?: Point[];
+  timingChart?: TimingChartData;
+  truthTable?: TruthTableData;
+}
+
+export interface PageHistoryStack {
+  past: PageSnapshot[];
+  future: PageSnapshot[];
 }
 
 export interface ActiveWireDraft {
@@ -169,19 +177,55 @@ function withActivePageData(
   };
 }
 
-function cloneSnapshot(project: CircuitProject): HistorySnapshot {
+function cloneActivePageSnapshot(project: CircuitProject): PageSnapshot {
   const synced = withActivePageData(project, project.components, project.wires);
+  const active = synced.pages.find((p) => p.id === synced.activePageId);
   return {
-    pages: structuredClone(synced.pages),
-    activePageId: synced.activePageId,
-    customICTemplates: structuredClone(synced.customICTemplates),
+    components: structuredClone(active?.components ?? synced.components),
+    wires: structuredClone(active?.wires ?? synced.wires),
+    manualJunctions: active?.manualJunctions
+      ? structuredClone(active.manualJunctions)
+      : undefined,
+    timingChart: active?.timingChart ? structuredClone(active.timingChart) : undefined,
+    truthTable: active?.truthTable ? structuredClone(active.truthTable) : undefined,
   };
+}
+
+function pushPageHistory(state: {
+  historyByPage: Record<string, PageHistoryStack>;
+  project: CircuitProject;
+}): {
+  historyByPage: Record<string, PageHistoryStack>;
+  past: PageSnapshot[];
+  future: PageSnapshot[];
+} {
+  const pageId = state.project.activePageId;
+  const stack = state.historyByPage[pageId] ?? { past: [], future: [] };
+  const nextPast = [
+    ...stack.past.slice(-(MAX_HISTORY - 1)),
+    cloneActivePageSnapshot(state.project),
+  ];
+  return {
+    historyByPage: {
+      ...state.historyByPage,
+      [pageId]: { past: nextPast, future: [] },
+    },
+    past: nextPast,
+    future: [],
+  };
+}
+
+function isPointOnPolyline(pt: Point, poly: Point[], tolerance: number = 2.5): boolean {
+  for (let i = 0; i < poly.length - 1; i++) {
+    if (isPointOnSegment(pt, poly[i], poly[i + 1], tolerance)) return true;
+  }
+  return false;
 }
 
 /**
  * Re-route all non-diagonal wires connected to a rotated component using the strict
- * obstacle-avoidance + outward-stub A* router so stale waypoints never cause diagonal
- * stretches or IC penetrations after 90°/180°/270° rotation.
+ * obstacle-avoidance + outward-stub A* router, AND reconnect any T-junction child wires
+ * whose endpoints sat on a re-routed parent wire so branches are never left floating (#7).
  */
 function rerouteConnectedWiresAfterRotation(
   compId: string,
@@ -203,8 +247,14 @@ function rerouteConnectedWiresAfterRotation(
     manualJunctions
   ).allPins;
 
-  const committed: Wire[] = [];
+  // Snapshot old polylines BEFORE re-routing to detect dependent T-branch child wires
+  const oldPolyByWireId = new Map<string, Point[]>();
+  for (const w of prevWires) {
+    oldPolyByWireId.set(w.id, getWirePolyline(w, prevComponents));
+  }
+
   const connectedIndices: number[] = [];
+  const connectedWireIdSet = new Set<string>();
   for (let i = 0; i < synced.length; i++) {
     const w = synced[i];
     const attached =
@@ -212,12 +262,70 @@ function rerouteConnectedWiresAfterRotation(
       (w.fromPin?.componentId === compId || w.toPin?.componentId === compId);
     if (attached) {
       connectedIndices.push(i);
-    } else {
-      committed.push(w);
+      connectedWireIdSet.add(w.id);
+    }
+  }
+
+  // Detect any unpinned T-branch endpoints on other wires that landed on a connected main wire
+  interface DependentBranch {
+    childIdx: number;
+    end: 'from' | 'to';
+    parentWireId: string;
+    oldBranchPt: Point;
+  }
+  const dependentBranches: DependentBranch[] = [];
+  const dependentChildIndices = new Set<number>();
+
+  for (let i = 0; i < synced.length; i++) {
+    const child = synced[i];
+    if (connectedWireIdSet.has(child.id)) continue;
+    const childOldPoly = oldPolyByWireId.get(child.id);
+    if (!childOldPoly || childOldPoly.length < 2) continue;
+
+    if (!child.fromPin) {
+      const pt = childOldPoly[0];
+      for (const parentId of connectedWireIdSet) {
+        const parentPoly = oldPolyByWireId.get(parentId);
+        if (parentPoly && isPointOnPolyline(pt, parentPoly, 2.5)) {
+          dependentBranches.push({
+            childIdx: i,
+            end: 'from',
+            parentWireId: parentId,
+            oldBranchPt: pt,
+          });
+          dependentChildIndices.add(i);
+          break;
+        }
+      }
+    }
+    if (!child.toPin) {
+      const pt = childOldPoly[childOldPoly.length - 1];
+      for (const parentId of connectedWireIdSet) {
+        const parentPoly = oldPolyByWireId.get(parentId);
+        if (parentPoly && isPointOnPolyline(pt, parentPoly, 2.5)) {
+          dependentBranches.push({
+            childIdx: i,
+            end: 'to',
+            parentWireId: parentId,
+            oldBranchPt: pt,
+          });
+          dependentChildIndices.add(i);
+          break;
+        }
+      }
+    }
+  }
+
+  const committed: Wire[] = [];
+  for (let i = 0; i < synced.length; i++) {
+    if (!connectedWireIdSet.has(synced[i].id) && !dependentChildIndices.has(i)) {
+      committed.push(synced[i]);
     }
   }
 
   const resultWires = [...synced];
+
+  // Phase 1: Re-route all main wires connected to the rotated component
   for (const idx of connectedIndices) {
     const w = synced[idx];
     const myNetId = wireNetId.get(w.id);
@@ -254,6 +362,71 @@ function rerouteConnectedWiresAfterRotation(
       committed.push(updatedWire);
     } else {
       committed.push(w);
+    }
+  }
+
+  // Phase 2: Snap & re-route dependent T-junction branch wires onto the updated parent wire
+  const updatedByChild = new Map<number, Wire>();
+  for (const dep of dependentBranches) {
+    const parentWire = resultWires.find((w) => w.id === dep.parentWireId);
+    if (!parentWire) continue;
+    const newParentPoly = getWirePolyline(parentWire, nextComponents);
+    const snappedPt = findNearestGridPointOnPolyline(
+      newParentPoly,
+      dep.oldBranchPt,
+      gridSize
+    );
+    if (!snappedPt) continue;
+
+    const currentChild = updatedByChild.get(dep.childIdx) ?? resultWires[dep.childIdx];
+    const patchedChild: Wire =
+      dep.end === 'from'
+        ? { ...currentChild, fromPoint: snappedPt }
+        : { ...currentChild, toPoint: snappedPt };
+    updatedByChild.set(dep.childIdx, patchedChild);
+  }
+
+  for (const [childIdx, patchedChild] of updatedByChild.entries()) {
+    if (patchedChild.isDiagonal) {
+      resultWires[childIdx] = patchedChild;
+      committed.push(patchedChild);
+      continue;
+    }
+    const myNetId = wireNetId.get(patchedChild.id);
+    const { start, end } = getWireEndpoints(patchedChild, nextComponents);
+    const otherNetWires = committed.filter(
+      (cw) => myNetId === undefined || wireNetId.get(cw.id) !== myNetId
+    );
+    const sameNetWires = committed.filter(
+      (cw) => myNetId !== undefined && wireNetId.get(cw.id) === myNetId
+    );
+    const blockedPinPts = nextPins
+      .filter((p) => !pointsEqual(p.point, start, 1.5) && !pointsEqual(p.point, end, 1.5))
+      .map((p) => p.point);
+
+    const routed = routeOrthogonalAStar(start, end, nextComponents, {
+      wires: sameNetWires,
+      forbiddenWires: otherNetWires,
+      blockedPoints: blockedPinPts,
+      strictAvoidance: true,
+      gridSize,
+      fromPin: patchedChild.fromPin,
+      toPin: patchedChild.toPin,
+    });
+    if (routed.length > 0) {
+      const clean = simplifyOrthogonalPolyline([start, ...routed]);
+      const finalChild: Wire = {
+        ...patchedChild,
+        fromPoint: clean[0],
+        toPoint: clean[clean.length - 1],
+        waypoints: clean.slice(1, -1),
+        directSegments: true,
+      };
+      resultWires[childIdx] = finalChild;
+      committed.push(finalChild);
+    } else {
+      resultWires[childIdx] = patchedChild;
+      committed.push(patchedChild);
     }
   }
 
@@ -313,8 +486,12 @@ function getNextLabel(
 
 interface CircuitStoreState {
   project: CircuitProject;
-  past: HistorySnapshot[];
-  future: HistorySnapshot[];
+  /** Independent per-page Undo/Redo stacks keyed by pageId */
+  historyByPage: Record<string, PageHistoryStack>;
+  /** Mirror of active page's past stack for reactive toolbar button state */
+  past: PageSnapshot[];
+  /** Mirror of active page's future stack for reactive toolbar button state */
+  future: PageSnapshot[];
 
   // Saved composite "My IC" templates (persisted in localStorage & .edit files)
   myICTemplates: MyICGroupTemplate[];
@@ -483,6 +660,7 @@ const initial = buildInitialState();
 
 export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
   project: initial.project,
+  historyByPage: {},
   past: [],
   future: [],
   myICTemplates: initial.myICTemplates,
@@ -612,7 +790,11 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         newPage.timingChart = createDefaultTimingChartData();
       }
       return {
-        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(synced)],
+        historyByPage: {
+          ...state.historyByPage,
+          [newPage.id]: { past: [], future: [] },
+        },
+        past: [],
         future: [],
         project: {
           ...synced,
@@ -641,7 +823,11 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       );
       newPage.truthTable = structuredClone(data);
       return {
-        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(synced)],
+        historyByPage: {
+          ...state.historyByPage,
+          [newPage.id]: { past: [], future: [] },
+        },
+        past: [],
         future: [],
         project: {
           ...synced,
@@ -658,8 +844,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
 
   updateActiveTruthTable: (data) =>
     set((state) => ({
-      past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-      future: [],
+      ...pushPageHistory(state),
       project: {
         ...state.project,
         pages: state.project.pages.map((p) =>
@@ -670,10 +855,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
 
   updateActiveTimingChart: (data, recordHistory = true) =>
     set((state) => ({
-      past: recordHistory
-        ? [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)]
-        : state.past,
-      future: recordHistory ? [] : state.future,
+      ...(recordHistory ? pushPageHistory(state) : {}),
       project: {
         ...state.project,
         pages: state.project.pages.map((p) =>
@@ -693,7 +875,11 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       const target = synced.pages.find((p) => p.id === pageId);
       if (!target) return state;
 
+      const targetHistory = state.historyByPage[target.id] ?? { past: [], future: [] };
+
       return {
+        past: targetHistory.past,
+        future: targetHistory.future,
         project: {
           ...synced,
           mode: target.kind ?? 'circuit',
@@ -740,10 +926,15 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       nextPages.splice(sourceIdx + 1, 0, clonedPage);
 
       return {
-        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(synced)],
+        historyByPage: {
+          ...state.historyByPage,
+          [clonedPage.id]: { past: [], future: [] },
+        },
+        past: [],
         future: [],
         project: {
           ...synced,
+          mode: clonedPage.kind ?? 'circuit',
           pages: nextPages,
           activePageId: clonedPage.id,
           components: clonedPage.components,
@@ -771,11 +962,18 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
           ? nextPages[Math.max(0, idx - 1)]
           : nextPages.find((p) => p.id === synced.activePageId) ?? nextPages[0];
 
+      // Dispose deleted page's independent Undo/Redo stack
+      const nextHistoryByPage = { ...state.historyByPage };
+      delete nextHistoryByPage[pageId];
+      const activeStack = nextHistoryByPage[nextActive.id] ?? { past: [], future: [] };
+
       return {
-        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(synced)],
-        future: [],
+        historyByPage: nextHistoryByPage,
+        past: activeStack.past,
+        future: activeStack.future,
         project: {
           ...synced,
+          mode: nextActive.kind ?? 'circuit',
           pages: nextPages,
           activePageId: nextActive.id,
           components: nextActive.components,
@@ -909,11 +1107,43 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
 
     const idMap = new Map<string, string>();
     const compIdSet = new Set(clip.components.map((c) => c.id));
+    // Track occupied reference designators on target page to prevent duplicates (e.g. U1, U2 -> U3, U4)
+    const occupiedLabels = new Set(
+      state.project.components.map((c) => c.label.trim()).filter(Boolean)
+    );
+    const NON_RENUMBER_TYPES = new Set([
+      'text_label',
+      'gnd',
+      'gnd_slash',
+      'node_dot',
+      'power_port',
+    ]);
 
     const newComponents: CircuitComponent[] = clip.components.map((orig) => {
       const newId = generateId('cmp');
       idMap.set(orig.id, newId);
       const cloned = structuredClone(orig);
+
+      const trimmedLabel = cloned.label.trim();
+      if (
+        trimmedLabel &&
+        !NON_RENUMBER_TYPES.has(cloned.type) &&
+        occupiedLabels.has(trimmedLabel)
+      ) {
+        const match = /^([A-Za-z]+)(\d+)$/.exec(trimmedLabel);
+        if (match) {
+          const prefix = match[1];
+          let num = 1;
+          while (occupiedLabels.has(`${prefix}${num}`)) {
+            num += 1;
+          }
+          cloned.label = `${prefix}${num}`;
+        }
+      }
+      if (cloned.label.trim()) {
+        occupiedLabels.add(cloned.label.trim());
+      }
+
       return {
         ...cloned,
         id: newId,
@@ -963,8 +1193,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
     const mergedWires = [...state.project.wires, ...syncedNewWires];
 
     set((s) => ({
-      past: [...s.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(s.project)],
-      future: [],
+      ...pushPageHistory(s),
       project: withActivePageData(s.project, mergedComponents, mergedWires),
       clipboard: s.clipboard ? { ...s.clipboard, pasteCount: nextPasteCount } : null,
       selectedIds: [
@@ -978,8 +1207,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
 
   pushHistorySnapshot: () =>
     set((state) => ({
-      past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-      future: [],
+      ...pushPageHistory(state),
     })),
 
   addComponent: (type, position, customICTemplateId, inlineICTemplate) => {
@@ -1085,8 +1313,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
     set((s) => {
       const nextComps = [...s.project.components, newComp];
       return {
-        past: [...s.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(s.project)],
-        future: [],
+        ...pushPageHistory(s),
         project: withActivePageData(s.project, nextComps, s.project.wires),
         selectedIds: [id],
       };
@@ -1158,8 +1385,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
     const mergedWires = [...state.project.wires, ...syncedNewWires];
 
     set((s) => ({
-      past: [...s.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(s.project)],
-      future: [],
+      ...pushPageHistory(s),
       project: withActivePageData(s.project, mergedComponents, mergedWires),
       selectedIds: [
         ...newComponents.map((c) => c.id),
@@ -1483,8 +1709,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       );
 
       return {
-        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-        future: [],
+        ...pushPageHistory(state),
         project: withActivePageData(state.project, nextComponents, resultWires),
       };
     }),
@@ -1580,8 +1805,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       const nextWires = syncWiresForComponents(rotatedWires, nextComponents);
 
       return {
-        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-        future: [],
+        ...pushPageHistory(state),
         project: withActivePageData(state.project, nextComponents, nextWires),
       };
     });
@@ -1618,10 +1842,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       }
 
       return {
-        past: recordHistory
-          ? [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)]
-          : state.past,
-        future: recordHistory ? [] : state.future,
+        ...(recordHistory ? pushPageHistory(state) : {}),
         project: withActivePageData(state.project, nextComponents, nextWires),
       };
     }),
@@ -1655,8 +1876,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       }
 
       return {
-        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-        future: [],
+        ...pushPageHistory(state),
         project: withActivePageData(state.project, nextComponents, nextWires),
         selectedIds: [],
       };
@@ -1859,8 +2079,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       const nextWires = [...state.project.wires, newWire];
 
       return {
-        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-        future: [],
+        ...pushPageHistory(state),
         project: withActivePageData(state.project, state.project.components, nextWires),
         activeWireDraft: null,
         selectedIds: [newWire.id],
@@ -1939,8 +2158,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         return { ...p, manualJunctions: nextManual };
       });
       return {
-        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-        future: [],
+        ...pushPageHistory(state),
         project: { ...state.project, pages },
       };
     }),
@@ -2076,8 +2294,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
     if (updatedCount === 0) return 0;
 
     set((s) => ({
-      past: [...s.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(s.project)],
-      future: [],
+      ...pushPageHistory(s),
       project: withActivePageData(s.project, s.project.components, nextWires),
     }));
 
@@ -2086,8 +2303,6 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
 
   addCustomICTemplate: (template) =>
     set((state) => ({
-      past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-      future: [],
       project: {
         ...state.project,
         customICTemplates: [...state.project.customICTemplates, template],
@@ -2096,8 +2311,6 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
 
   deleteCustomICTemplate: (id) =>
     set((state) => ({
-      past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-      future: [],
       project: {
         ...state.project,
         customICTemplates: state.project.customICTemplates.filter((t) => t.id !== id),
@@ -2212,23 +2425,40 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
 
   undo: () =>
     set((state) => {
-      if (state.past.length === 0) return state;
-      const previous = state.past[state.past.length - 1];
-      const currentSnap = cloneSnapshot(state.project);
-      const activePage =
-        previous.pages.find((p) => p.id === previous.activePageId) ??
-        previous.pages[0];
+      const pageId = state.project.activePageId;
+      const stack = state.historyByPage[pageId];
+      if (!stack || stack.past.length === 0) return state;
+
+      const previous = stack.past[stack.past.length - 1];
+      const currentSnap = cloneActivePageSnapshot(state.project);
+      const nextPast = stack.past.slice(0, -1);
+      const nextFuture = [currentSnap, ...stack.future.slice(0, MAX_HISTORY - 1)];
+
+      const nextPages = state.project.pages.map((p) =>
+        p.id === pageId
+          ? {
+              ...p,
+              components: previous.components,
+              wires: previous.wires,
+              manualJunctions: previous.manualJunctions,
+              timingChart: previous.timingChart,
+              truthTable: previous.truthTable,
+            }
+          : p
+      );
 
       return {
-        past: state.past.slice(0, -1),
-        future: [currentSnap, ...state.future.slice(0, MAX_HISTORY - 1)],
+        historyByPage: {
+          ...state.historyByPage,
+          [pageId]: { past: nextPast, future: nextFuture },
+        },
+        past: nextPast,
+        future: nextFuture,
         project: {
           ...state.project,
-          pages: previous.pages,
-          activePageId: activePage.id,
-          components: activePage.components,
-          wires: activePage.wires,
-          customICTemplates: previous.customICTemplates,
+          pages: nextPages,
+          components: previous.components,
+          wires: previous.wires,
         },
         selectedIds: [],
         activeWireDraft: null,
@@ -2237,30 +2467,54 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
 
   redo: () =>
     set((state) => {
-      if (state.future.length === 0) return state;
-      const next = state.future[0];
-      const currentSnap = cloneSnapshot(state.project);
-      const activePage =
-        next.pages.find((p) => p.id === next.activePageId) ?? next.pages[0];
+      const pageId = state.project.activePageId;
+      const stack = state.historyByPage[pageId];
+      if (!stack || stack.future.length === 0) return state;
+
+      const next = stack.future[0];
+      const currentSnap = cloneActivePageSnapshot(state.project);
+      const nextPast = [...stack.past.slice(-(MAX_HISTORY - 1)), currentSnap];
+      const nextFuture = stack.future.slice(1);
+
+      const nextPages = state.project.pages.map((p) =>
+        p.id === pageId
+          ? {
+              ...p,
+              components: next.components,
+              wires: next.wires,
+              manualJunctions: next.manualJunctions,
+              timingChart: next.timingChart,
+              truthTable: next.truthTable,
+            }
+          : p
+      );
 
       return {
-        past: [...state.past.slice(-(MAX_HISTORY - 1)), currentSnap],
-        future: state.future.slice(1),
+        historyByPage: {
+          ...state.historyByPage,
+          [pageId]: { past: nextPast, future: nextFuture },
+        },
+        past: nextPast,
+        future: nextFuture,
         project: {
           ...state.project,
-          pages: next.pages,
-          activePageId: activePage.id,
-          components: activePage.components,
-          wires: activePage.wires,
-          customICTemplates: next.customICTemplates,
+          pages: nextPages,
+          components: next.components,
+          wires: next.wires,
         },
         selectedIds: [],
         activeWireDraft: null,
       };
     }),
 
-  canUndo: () => get().past.length > 0,
-  canRedo: () => get().future.length > 0,
+  canUndo: () => {
+    const s = get();
+    return (s.historyByPage[s.project.activePageId]?.past.length ?? 0) > 0;
+  },
+  canRedo: () => {
+    const s = get();
+    return (s.historyByPage[s.project.activePageId]?.future.length ?? 0) > 0;
+  },
 
   loadEditProject: (loadedProject, loadedMyICs) => {
     persistMyICs(loadedMyICs);
@@ -2268,6 +2522,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
     set((state) => ({
       project: loadedProject,
       myICTemplates: loadedMyICs,
+      historyByPage: {},
       past: [],
       future: [],
       selectedIds: [],
@@ -2282,8 +2537,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
 
   clearCanvas: () =>
     set((state) => ({
-      past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-      future: [],
+      ...pushPageHistory(state),
       project: withActivePageData(state.project, [], []),
       selectedIds: [],
       activeWireDraft: null,

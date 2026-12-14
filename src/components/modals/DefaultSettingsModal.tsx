@@ -192,13 +192,13 @@ export const DefaultSettingsModal: React.FC = () => {
                 className="rounded border-slate-300"
               />
             </label>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-slate-700">クロック（Cp）の初期配置</span>
-              <div className="grid grid-cols-2 gap-1.5 w-52">
+              <div className="grid grid-cols-2 gap-1.5 w-60 shrink-0">
                 <button
                   type="button"
                   onClick={() => updateDefaultSettings({ ffDefaultClockPosition: 'left' })}
-                  className={`py-1 px-2 rounded border text-[11px] transition-colors ${
+                  className={`py-1 px-2 rounded border text-[11px] whitespace-nowrap transition-colors ${
                     (d.ffDefaultClockPosition ?? 'left') === 'left'
                       ? 'bg-blue-600 text-white border-blue-600 font-medium'
                       : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -209,7 +209,7 @@ export const DefaultSettingsModal: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => updateDefaultSettings({ ffDefaultClockPosition: 'top' })}
-                  className={`py-1 px-2 rounded border text-[11px] transition-colors ${
+                  className={`py-1 px-2 rounded border text-[11px] whitespace-nowrap transition-colors ${
                     d.ffDefaultClockPosition === 'top'
                       ? 'bg-blue-600 text-white border-blue-600 font-medium'
                       : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -219,13 +219,13 @@ export const DefaultSettingsModal: React.FC = () => {
                 </button>
               </div>
             </div>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-slate-700">クロック（Cp）の初期トリガ極性</span>
-              <div className="grid grid-cols-2 gap-1.5 w-52">
+              <div className="grid grid-cols-2 gap-1.5 w-60 shrink-0">
                 <button
                   type="button"
                   onClick={() => updateDefaultSettings({ ffDefaultClockFalling: true })}
-                  className={`py-1 px-2 rounded border text-[11px] transition-colors ${
+                  className={`py-1 px-2 rounded border text-[11px] whitespace-nowrap transition-colors ${
                     d.ffDefaultClockFalling
                       ? 'bg-blue-600 text-white border-blue-600 font-medium'
                       : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
@@ -236,7 +236,7 @@ export const DefaultSettingsModal: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => updateDefaultSettings({ ffDefaultClockFalling: false })}
-                  className={`py-1 px-2 rounded border text-[11px] transition-colors ${
+                  className={`py-1 px-2 rounded border text-[11px] whitespace-nowrap transition-colors ${
                     !d.ffDefaultClockFalling
                       ? 'bg-blue-600 text-white border-blue-600 font-medium'
                       : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'

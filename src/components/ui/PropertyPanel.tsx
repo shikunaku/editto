@@ -829,7 +829,7 @@ export const PropertyPanel: React.FC<PropertyPanelProps> = ({
                   </kbd>
                 </li>
                 <li className="flex items-center justify-between gap-2">
-                  <span className="whitespace-nowrap">Word用コピー</span>
+                  <span className="whitespace-nowrap">コピー (選択:図面 / 未選択:Word)</span>
                   <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     Ctrl+C
                   </kbd>

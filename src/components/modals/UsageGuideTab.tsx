@@ -251,7 +251,7 @@ const GUIDE_STEPS: GuideStep[] = [
         <kbd className="px-1 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
           Ctrl+C
         </kbd>
-        ）を押し、Microsoft Word 上でそのまま{' '}
+        ：<strong>選択中は図面内コピー／未選択時はWord用画像コピー</strong>）を押し、Microsoft Word 上でそのまま{' '}
         <kbd className="px-1 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
           Ctrl+V
         </kbd>{' '}

@@ -54,6 +54,19 @@ export const PageTabBar: React.FC = () => {
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [isAddMenuOpen, setIsAddMenuOpen] = useState(false);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
+  const tabRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  // Auto-scroll active page tab into view whenever pages are added or switched
+  useEffect(() => {
+    const activeEl = tabRefs.current[project.activePageId];
+    if (activeEl) {
+      activeEl.scrollIntoView({
+        inline: 'nearest',
+        block: 'nearest',
+        behavior: 'smooth',
+      });
+    }
+  }, [project.activePageId, project.pages.length]);
 
   useEffect(() => {
     if (!isAddMenuOpen) return;
@@ -101,6 +114,9 @@ export const PageTabBar: React.FC = () => {
           return (
             <div
               key={page.id}
+              ref={(el) => {
+                tabRefs.current[page.id] = el;
+              }}
               draggable={!isEditing}
               onDragStart={() => setDragIndex(index)}
               onDragOver={(e) => {

@@ -178,7 +178,8 @@ function getComponentBodyLocalBounds(comp: CircuitComponent): Bounds | null {
 export function getComponentObstacleRects(
   components: CircuitComponent[],
   extraMargin: number = 0,
-  exemptInteriorPoints?: Point[]
+  exemptInteriorPoints?: Point[],
+  internalPinRefs?: Array<PinRef | null | undefined>
 ): Bounds[] {
   const rects: Bounds[] = [];
   for (const comp of components) {
@@ -204,14 +205,21 @@ export function getComponentObstacleRects(
       if (wy > maxY) maxY = wy;
     }
 
-    // For DIP/SIP custom_ic packages: if the wire is an INTERNAL circuit wire whose start or end
-    // lies strictly inside this package body (or on its inner pin edge), do not block the package
-    // itself so internal gates/FFs can be wired freely. For all external wires, block the full IC box.
-    if (comp.type === 'custom_ic' && exemptInteriorPoints && exemptInteriorPoints.length > 0) {
-      const hasInteriorEndpoint = exemptInteriorPoints.some(
-        (pt) => pt.x >= minX - 1 && pt.x <= maxX + 1 && pt.y >= minY - 1 && pt.y <= maxY + 1
+    // For DIP/SIP custom_ic packages: ONLY exempt the package body when routing an INTERNAL
+    // circuit wire (an `_in` pin on this IC, or an endpoint strictly inside the IC cavity).
+    // External pins (`_out`) NEVER exempt their own IC body, preventing self-IC penetration (#6).
+    if (comp.type === 'custom_ic') {
+      const attachesToInnerPin = Boolean(
+        internalPinRefs?.some(
+          (ref) => ref && ref.componentId === comp.id && ref.pinId.endsWith('_in')
+        )
       );
-      if (hasInteriorEndpoint) continue;
+      const hasStrictlyInteriorEndpoint = Boolean(
+        exemptInteriorPoints?.some(
+          (pt) => pt.x > minX + 2 && pt.x < maxX - 2 && pt.y > minY + 2 && pt.y < maxY - 2
+        )
+      );
+      if (attachesToInnerPin || hasStrictlyInteriorEndpoint) continue;
     }
 
     // Expand by extraMargin (and add slight top clearance when component label is shown)
@@ -233,6 +241,64 @@ export function getComponentObstacleRects(
     });
   }
   return rects;
+}
+
+/**
+ * Find the closest grid-snapped point lying on any segment of `polyline` to `referencePoint`.
+ * Used to re-attach T-junction branch wires when their parent main wire is re-routed after rotation.
+ */
+export function findNearestGridPointOnPolyline(
+  polyline: Point[],
+  referencePoint: Point,
+  gridSize: number = GRID_SIZE
+): Point | null {
+  if (polyline.length < 2) return null;
+  let bestPt: Point | null = null;
+  let bestDistSq = Infinity;
+
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const a = polyline[i];
+    const b = polyline[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq < 1e-6) continue;
+
+    const t = Math.max(
+      0,
+      Math.min(1, ((referencePoint.x - a.x) * dx + (referencePoint.y - a.y) * dy) / lenSq)
+    );
+    const projX = a.x + t * dx;
+    const projY = a.y + t * dy;
+
+    let candidate: Point;
+    if (Math.abs(dy) <= EPS) {
+      const minX = Math.min(a.x, b.x);
+      const maxX = Math.max(a.x, b.x);
+      candidate = {
+        x: Math.max(minX, Math.min(maxX, snapToGrid(projX, gridSize))),
+        y: a.y,
+      };
+    } else if (Math.abs(dx) <= EPS) {
+      const minY = Math.min(a.y, b.y);
+      const maxY = Math.max(a.y, b.y);
+      candidate = {
+        x: a.x,
+        y: Math.max(minY, Math.min(maxY, snapToGrid(projY, gridSize))),
+      };
+    } else {
+      candidate = { x: Math.round(projX), y: Math.round(projY) };
+    }
+
+    const dSq =
+      (candidate.x - referencePoint.x) ** 2 + (candidate.y - referencePoint.y) ** 2;
+    if (dSq < bestDistSq) {
+      bestDistSq = dSq;
+      bestPt = candidate;
+    }
+  }
+
+  return bestPt;
 }
 
 /** Check if any segment in `points` passes over any blocked point (e.g. another net's pin tip) */
@@ -461,7 +527,10 @@ export function isWireCleanOrthogonal(
 
   const start = poly[0];
   const end = poly[poly.length - 1];
-  const obstacles = getComponentObstacleRects(components, 0, [start, end]);
+  const obstacles = getComponentObstacleRects(components, 0, [start, end], [
+    options.fromPin,
+    options.toPin,
+  ]);
   if (polylineHitsAnyObstacle(poly, obstacles)) return false;
 
   const blocked = (options.blockedPoints ?? []).filter(
@@ -741,7 +810,10 @@ export function routeOrthogonalAStar(
   const gridSize = options?.gridSize ?? GRID_SIZE;
   const preferHorizontal = options?.preferHorizontalFirst ?? true;
   const obstacleMargin = options?.strictAvoidance ? Math.min(gridSize * 0.5, 10) : 0;
-  const obstacles = getComponentObstacleRects(components, obstacleMargin, [from, to]);
+  const obstacles = getComponentObstacleRects(components, obstacleMargin, [from, to], [
+    options?.fromPin,
+    options?.toPin,
+  ]);
   const wireSegs = options?.wires ? collectWireSegments(options.wires, components) : [];
   const forbiddenSegs = options?.forbiddenWires
     ? collectWireSegments(options.forbiddenWires, components)

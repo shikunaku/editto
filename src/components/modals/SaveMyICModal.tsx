@@ -119,7 +119,7 @@ export const SaveMyICModal: React.FC = () => {
             <button
               type="submit"
               disabled={!isNameValid}
-              className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold shadow-xs transition-colors"
+              className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 active:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold shadow-xs transition-colors"
             >
               マイICに登録
             </button>

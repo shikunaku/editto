@@ -5,8 +5,23 @@ import type {
   CustomICTemplate,
   Rotation,
 } from '../../types/circuit';
-import { getCustomICPinBoxes } from '../../utils/geometry';
+import { getCustomICPinBoxes, rotatePoint } from '../../utils/geometry';
 import { FormattedSvgText } from './FormattedSvgText';
+
+function rotatePinSide(
+  side: 'left' | 'right' | 'top' | 'bottom',
+  rotation: Rotation
+): 'left' | 'right' | 'top' | 'bottom' {
+  const order: Array<'left' | 'top' | 'right' | 'bottom'> = [
+    'left',
+    'top',
+    'right',
+    'bottom',
+  ];
+  const idx = order.indexOf(side);
+  const steps = ((rotation / 90) % 4 + 4) % 4;
+  return order[(idx + steps) % 4];
+}
 
 interface CustomICBlockProps {
   template: CustomICTemplate;
@@ -133,38 +148,53 @@ export const CustomICBlock: React.FC<CustomICBlockProps> = ({
                   {box.number}
                 </text>
               )}
-              {box.name && (
-                <FormattedSvgText
-                  text={box.name}
-                  x={
-                    box.side === 'left'
-                      ? box.boxX - 4
-                      : box.side === 'right'
-                        ? box.boxX + box.boxW + 4
-                        : cx
-                  }
-                  y={
-                    box.side === 'top'
-                      ? box.boxY - 4
-                      : box.side === 'bottom'
-                        ? box.boxY + box.boxH + pinNameSize + 2
-                        : cy + pinNameSize * 0.35
-                  }
-                  textAnchor={
-                    box.side === 'left'
-                      ? 'end'
-                      : box.side === 'right'
-                        ? 'start'
-                        : 'middle'
-                  }
-                  fontFamily={fontFamily}
-                  fontSizePx={pinNameSize}
-                />
-              )}
             </g>
           );
         })}
       </g>
+
+      {/* Upright Pin Name Labels (rendered outside rotate() so text is NEVER upside-down and stays clear of boxes/frames) */}
+      {pinBoxes.map((box) => {
+        if (!box.name) return null;
+        const visualSide = rotatePinSide(box.side, rotation);
+        // Anchor just inside the IC body edge (opposite the pin box) with clean padding when room permits,
+        // or cleanly outside the pin box for narrow SIP/DIP packages so labels never overlap pin numbers or borders.
+        const rotatedOuter = rotatePoint(box.outerPoint, rotation);
+        const labelPad = 5;
+        let lx = rotatedOuter.x;
+        let ly = rotatedOuter.y + pinNameSize * 0.35;
+        let anchor: 'start' | 'middle' | 'end' = 'middle';
+
+        if (visualSide === 'left') {
+          lx = rotatedOuter.x - labelPad;
+          ly = rotatedOuter.y + pinNameSize * 0.35;
+          anchor = 'end';
+        } else if (visualSide === 'right') {
+          lx = rotatedOuter.x + labelPad;
+          ly = rotatedOuter.y + pinNameSize * 0.35;
+          anchor = 'start';
+        } else if (visualSide === 'top') {
+          lx = rotatedOuter.x;
+          ly = rotatedOuter.y - labelPad;
+          anchor = 'middle';
+        } else {
+          lx = rotatedOuter.x;
+          ly = rotatedOuter.y + pinNameSize + labelPad - 1;
+          anchor = 'middle';
+        }
+
+        return (
+          <FormattedSvgText
+            key={`lbl_${box.pinId}`}
+            text={box.name}
+            x={lx}
+            y={ly}
+            textAnchor={anchor}
+            fontFamily={fontFamily}
+            fontSizePx={pinNameSize}
+          />
+        );
+      })}
 
       {/* Optional IC Reference / Model Header above the package */}
       {headerText && (
