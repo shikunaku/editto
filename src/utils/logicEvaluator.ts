@@ -384,6 +384,32 @@ export function evaluateLogicCircuitToTruthTable(
     }
   }
 
+  // 3b. Explicitly union all wires AND pins passing through every manual junction dot (●)
+  //     using rounded integer grid coordinates to guarantee zero floating-point mismatch (#5)
+  for (const mp of manualJunctions) {
+    const pt = { x: Math.round(mp.x), y: Math.round(mp.y) };
+    const touchingNodes: number[] = [];
+    for (const wp of wirePolys) {
+      for (let k = 0; k < wp.points.length - 1; k++) {
+        if (isPointOnSegment(pt, wp.points[k], wp.points[k + 1], 1.5)) {
+          touchingNodes.push(wp.nodeIdx);
+          break;
+        }
+      }
+    }
+    for (const pn of pinNodes) {
+      if (
+        Math.round(pn.point.x) === pt.x &&
+        Math.round(pn.point.y) === pt.y
+      ) {
+        touchingNodes.push(pn.nodeIdx);
+      }
+    }
+    for (let k = 1; k < touchingNodes.length; k++) {
+      dsu.union(touchingNodes[0], touchingNodes[k]);
+    }
+  }
+
   // 4. Union component pins with wires (endpoint match OR wire passing through the pin tip)
   for (const pn of pinNodes) {
     for (const wp of wirePolys) {

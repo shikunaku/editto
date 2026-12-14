@@ -738,7 +738,9 @@ export const PropertyPanel: React.FC<PropertyPanelProps> = ({
                           <span className="tabular-nums">
                             交点 ({c.point.x}, {c.point.y})
                           </span>
-                          <span>{isOn ? '● 接続 ON' : '＋ 立体交差'}</span>
+                          <span className="whitespace-nowrap">
+                            {isOn ? '接続済み (● 導通あり)' : '＋ 立体交差 (絶縁)'}
+                          </span>
                         </button>
                       );
                     })}

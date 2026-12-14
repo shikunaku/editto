@@ -41,7 +41,6 @@ import {
 } from '../utils/projectStorage';
 import { createDefaultTruthTableData } from '../utils/logicEvaluator';
 import {
-  alignWireStartForStraightT,
   computeDraftSegmentPoints,
   computeElectricalNetIds,
   findNearestGridPointOnPolyline,
@@ -54,7 +53,6 @@ import {
   polylineHitsAnyBlockedPoint,
   routeOrthogonalAStar,
   simplifyOrthogonalPolyline,
-  trimWirePolylineAgainstExisting,
 } from '../utils/router';
 
 export interface PageSnapshot {
@@ -1993,22 +1991,8 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
           ? forceDiagonal
           : state.wireRoutingMode === 'diagonal';
 
-      // When starting on an existing wire with no waypoints and finishing on a pin,
-      // align the branch root for a straight crank-free T-connection if within 1–2 grids.
-      const effectiveFromPoint =
-        !useDiagonal &&
-        !draft.fromPin &&
-        cleanedWaypoints.length === 0 &&
-        resolvedToPin
-          ? alignWireStartForStraightT(
-              draft.fromPoint,
-              resolvedToPoint,
-              state.project.wires,
-              state.project.components,
-              state.project.settings.grid.gridSize
-            )
-          : draft.fromPoint;
-
+      // Keep user-clicked start & end coordinates strictly locked as fixed anchors (#1)
+      const effectiveFromPoint = draft.fromPoint;
       const last =
         cleanedWaypoints[cleanedWaypoints.length - 1] ?? effectiveFromPoint;
 
@@ -2042,26 +2026,19 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         }
       }
 
-      // Trim any redundant parallel overlap with existing wires at start/end so T-junction dots
-      // land strictly at the true perpendicular contact point
-      let finalFromPoint = effectiveFromPoint;
-      let finalToPoint = resolvedToPoint;
-      let finalWaypoints = cleanedWaypoints;
-
-      if (!useDiagonal) {
-        const trimmed = trimWirePolylineAgainstExisting(
-          [effectiveFromPoint, ...cleanedWaypoints, resolvedToPoint],
-          state.project.wires,
-          state.project.components,
-          { fromPin: draft.fromPin, toPin: resolvedToPin }
-        );
-        if (trimmed.length < 2) {
-          return { activeWireDraft: null };
-        }
-        finalFromPoint = trimmed[0];
-        finalToPoint = trimmed[trimmed.length - 1];
-        finalWaypoints = trimmed.slice(1, -1);
+      // Normalize intermediate vertices (remove collinear duplicates & 180° backtrack spurs)
+      // while strictly preserving user-clicked start (`effectiveFromPoint`) & end (`resolvedToPoint`).
+      const normalized = simplifyOrthogonalPolyline([
+        effectiveFromPoint,
+        ...cleanedWaypoints,
+        resolvedToPoint,
+      ]);
+      if (normalized.length < 2) {
+        return { activeWireDraft: null };
       }
+      const finalFromPoint = effectiveFromPoint;
+      const finalToPoint = resolvedToPoint;
+      const finalWaypoints = normalized.slice(1, -1);
 
       const isDiagonalWire = Boolean(draft.hasDiagonal || useDiagonal);
 

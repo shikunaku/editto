@@ -423,17 +423,13 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
         setHoveredPin(pin);
 
         if (!pin) {
-          const draftAnchor = activeWireDraft
-            ? activeWireDraft.waypoints[activeWireDraft.waypoints.length - 1] ??
-              activeWireDraft.fromPoint
-            : null;
+          // Project onto the hovered wire segment snapped to grid without sliding away from cursor (#1)
           const wireSnap = findSnappedPointOnWire(
             project.wires,
             project.components,
             world,
             gridSize,
-            8,
-            !isDiagonalDraft ? draftAnchor : null
+            8
           );
           setHoveredWirePoint(wireSnap ? wireSnap.point : null);
         } else {
@@ -527,20 +523,16 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
         }
       }
 
-      // 3. If actively wiring: click on existing wire finishes T-junction; otherwise add waypoint
+      // 3. If actively wiring: click on existing wire finishes T-junction at exact clicked grid point (#1)
       // Holding Shift (or Diagonal mode) draws a direct straight/diagonal segment
       if (activeWireDraft) {
         const useDiagonal = wireRoutingMode === 'diagonal' || e.shiftKey;
-        const draftAnchor =
-          activeWireDraft.waypoints[activeWireDraft.waypoints.length - 1] ??
-          activeWireDraft.fromPoint;
         const wireSnap = findSnappedPointOnWire(
           project.wires,
           project.components,
           world,
           gridSize,
-          8,
-          !useDiagonal ? draftAnchor : null
+          8
         );
         if (wireSnap) {
           finishWire(null, wireSnap.point, useDiagonal);
@@ -790,14 +782,33 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
     (wireId: string, e: React.MouseEvent) => {
       // Let right-click or hand-pan mode bubble up to SVG
       if (e.button !== 0 || activeWireDraft || placingType || isPanMode) return;
+
+      const world = clientToWorld(e.clientX, e.clientY);
+
+      // Hit priority #1: Component pin tip ALWAYS takes precedence over existing wire segments
+      // so users can start a 2nd wire directly from an already-wired pin (#4).
+      if (!e.shiftKey) {
+        const pinHit = findNearestPin(
+          project.components,
+          world,
+          PIN_SNAP_RADIUS / Math.min(zoom, 1.2)
+        );
+        if (pinHit) {
+          e.stopPropagation();
+          startWire(
+            { componentId: pinHit.componentId, pinId: pinHit.pin.id },
+            pinHit.point
+          );
+          return;
+        }
+      }
+
       e.stopPropagation();
 
       if (e.shiftKey) {
         toggleSelection(wireId);
         return;
       }
-
-      const world = clientToWorld(e.clientX, e.clientY);
 
       // Selected wire: dragging a segment slides it parallelly (no accidental T-branch)
       if (selectedIds.includes(wireId)) {
@@ -849,6 +860,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       isPanMode,
       startWire,
       toggleSelection,
+      zoom,
     ]
   );
 

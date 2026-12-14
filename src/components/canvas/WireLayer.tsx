@@ -3,7 +3,6 @@ import { JUNCTION_RADIUS, WIRE_STROKE_WIDTH } from '../../constants/grid';
 import type { ActiveWireDraft } from '../../store/useCircuitStore';
 import type { CircuitComponent, Point, Wire } from '../../types/circuit';
 import {
-  alignWireStartForStraightT,
   computeDraftSegmentPoints,
   computeJunctionPoints,
   findWireCrossings,
@@ -11,7 +10,6 @@ import {
   isDraftPointThreeWayJunction,
   polylineToSvgPath,
   simplifyOrthogonalPolyline,
-  trimWirePolylineAgainstExisting,
 } from '../../utils/router';
 import type { ResolvedPin } from '../../utils/geometry';
 
@@ -95,23 +93,8 @@ export const WireLayer: React.FC<WireLayerProps> = ({
       ? { componentId: hoveredPin.componentId, pinId: hoveredPin.pin.id }
       : null;
 
-    // If starting from an existing wire with no waypoints yet and connecting straight to a pin,
-    // slide the branch root along the existing wire to eliminate 1–2 grid cranks.
-    const effectiveStart =
-      !draftDiagonal &&
-      !activeWireDraft.fromPin &&
-      activeWireDraft.waypoints.length === 0 &&
-      toPin
-        ? alignWireStartForStraightT(
-            activeWireDraft.fromPoint,
-            cursorWorldPoint,
-            wires,
-            components,
-            gridSize
-          )
-        : activeWireDraft.fromPoint;
-
-    const basePts = [effectiveStart, ...activeWireDraft.waypoints];
+    // Keep user-clicked start & end coordinates strictly locked (never silently slide endpoints #1)
+    const basePts = [activeWireDraft.fromPoint, ...activeWireDraft.waypoints];
     const last = basePts[basePts.length - 1];
     let preferHorizontal = true;
     if (basePts.length >= 2) {
@@ -133,12 +116,7 @@ export const WireLayer: React.FC<WireLayerProps> = ({
         toPin,
       }
     );
-    const raw = simplifyOrthogonalPolyline([...basePts, ...nextSeg]);
-    if (draftDiagonal) return raw;
-    return trimWirePolylineAgainstExisting(raw, wires, components, {
-      fromPin: activeWireDraft.fromPin,
-      toPin,
-    });
+    return simplifyOrthogonalPolyline([...basePts, ...nextSeg]);
   }, [
     activeWireDraft,
     components,
@@ -276,8 +254,8 @@ export const WireLayer: React.FC<WireLayerProps> = ({
               >
                 <title>
                   {isManualOn
-                    ? 'クリックで接続ドット (●) を解除（立体交差にする）'
-                    : 'クリックで接続ドット (●) を追加（4方向接続にする）'}
+                    ? '接続済み（● 導通あり）— クリックで立体交差（絶縁）へ切替'
+                    : '立体交差（絶縁）— クリックで接続ドット（● 導通あり）を追加'}
                 </title>
               </circle>
             </g>

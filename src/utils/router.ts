@@ -45,42 +45,75 @@ export function computeOrthogonalSegment(
   return [corner, to];
 }
 
-/** Remove duplicate consecutive points and redundant collinear midpoints (supports orthogonal & diagonal lines) */
+/**
+ * Remove duplicate consecutive points, 180° backtrack spurs (e.g. A -> B -> A 20px whiskers),
+ * and redundant collinear midpoints (supports both orthogonal & diagonal lines).
+ */
 export function simplifyOrthogonalPolyline(raw: Point[]): Point[] {
   if (raw.length <= 2) return raw;
 
-  const deduped: Point[] = [raw[0]];
+  let pts: Point[] = [raw[0]];
   for (let i = 1; i < raw.length; i++) {
-    if (!pointsEqual(raw[i], deduped[deduped.length - 1])) {
-      deduped.push(raw[i]);
+    if (!pointsEqual(raw[i], pts[pts.length - 1])) {
+      pts.push(raw[i]);
     }
   }
-  if (deduped.length <= 2) return deduped;
+  if (pts.length <= 2) return pts;
 
-  const simplified: Point[] = [deduped[0]];
-  for (let i = 1; i < deduped.length - 1; i++) {
-    const prev = simplified[simplified.length - 1];
-    const curr = deduped[i];
-    const next = deduped[i + 1];
+  // Iterate until no collinear midpoints or 180° reversal spurs remain
+  let changed = true;
+  while (changed && pts.length > 2) {
+    changed = false;
+    const nextPts: Point[] = [pts[0]];
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = nextPts[nextPts.length - 1];
+      const curr = pts[i];
+      const next = pts[i + 1];
 
-    const dx1 = curr.x - prev.x;
-    const dy1 = curr.y - prev.y;
-    const dx2 = next.x - curr.x;
-    const dy2 = next.y - curr.y;
+      if (pointsEqual(prev, curr)) {
+        changed = true;
+        continue;
+      }
 
-    // Cross product == 0 and same direction (dot > 0) => collinear redundant vertex
-    const cross = Math.abs(dx1 * dy2 - dy1 * dx2);
-    const dot = dx1 * dx2 + dy1 * dy2;
-    const len1 = Math.hypot(dx1, dy1);
-    const len2 = Math.hypot(dx2, dy2);
-    const isCollinear = len1 > 0 && len2 > 0 && cross / (len1 * len2) < 0.01 && dot > 0;
+      // Exact A -> B -> A reversal: drop B and skip duplicate A
+      if (pointsEqual(prev, next)) {
+        changed = true;
+        i += 1;
+        continue;
+      }
 
-    if (!isCollinear) {
-      simplified.push(curr);
+      const dx1 = curr.x - prev.x;
+      const dy1 = curr.y - prev.y;
+      const dx2 = next.x - curr.x;
+      const dy2 = next.y - curr.y;
+
+      const cross = Math.abs(dx1 * dy2 - dy1 * dx2);
+      const dot = dx1 * dx2 + dy1 * dy2;
+      const len1 = Math.hypot(dx1, dy1);
+      const len2 = Math.hypot(dx2, dy2);
+      const isCollinear = len1 > 0 && len2 > 0 && cross / (len1 * len2) < 0.01;
+
+      if (isCollinear && dot > 0) {
+        // Same-direction redundant midpoint -> drop curr
+        changed = true;
+        continue;
+      }
+      if (isCollinear && dot < 0) {
+        // 180° backtrack along the same line -> drop reversal vertex curr
+        changed = true;
+        continue;
+      }
+
+      nextPts.push(curr);
     }
+    const last = pts[pts.length - 1];
+    if (!pointsEqual(last, nextPts[nextPts.length - 1])) {
+      nextPts.push(last);
+    }
+    pts = nextPts;
   }
-  simplified.push(deduped[deduped.length - 1]);
-  return simplified;
+
+  return pts;
 }
 
 /** Build a direct polyline [start, ...waypoints, end] (for mixed orthogonal & diagonal wires) */
@@ -409,6 +442,32 @@ export function computeElectricalNetIds(
     }
     for (let k = 1; k < nodes.length; k++) {
       union(nodes[0], nodes[k]);
+    }
+  }
+
+  // 3b. Explicitly guarantee electrical continuity for every manual junction dot (●)
+  //     using rounded integer grid coordinates across all passing wires and pins (#5)
+  for (const mp of manualJunctions) {
+    const pt = { x: Math.round(mp.x), y: Math.round(mp.y) };
+    const touchingNodes: number[] = [];
+    for (const wp of wirePolys) {
+      for (let k = 0; k < wp.points.length - 1; k++) {
+        if (isPointOnSegment(pt, wp.points[k], wp.points[k + 1], 1.5)) {
+          touchingNodes.push(wp.nodeIdx);
+          break;
+        }
+      }
+    }
+    for (let i = 0; i < pinList.length; i++) {
+      if (
+        Math.round(pinList[i].point.x) === pt.x &&
+        Math.round(pinList[i].point.y) === pt.y
+      ) {
+        touchingNodes.push(i);
+      }
+    }
+    for (let k = 1; k < touchingNodes.length; k++) {
+      union(touchingNodes[0], touchingNodes[k]);
     }
   }
 
@@ -947,19 +1006,27 @@ export function routeOrthogonalAStar(
     }
   }
 
-  // Explicitly allow start, goal, and their 1-step pin lead-out cells
+  // Explicitly allow start & goal stub cells for the inner A* search (`routeStart -> routeEnd`).
+  // Crucially, block the actual `from` / `to` pin cells themselves during the inner search
+  // when stubs are active so A* never walks onto `to` before `toStub` (prevents 20px A->B->A whiskers #2).
   const allowedCells = new Set<string>([`${sx},${sy}`, `${gx},${gy}`]);
-  const fromLead = getPinLeadOutPoint(components, options?.fromPin, step);
-  if (fromLead) {
-    allowedCells.add(`${Math.round(fromLead.x / step)},${Math.round(fromLead.y / step)}`);
+  const blockedCellKeys = new Set<string>();
+  if (fromStub && !pointsEqual(fromStub, from)) {
+    const fx = Math.round(snapToGrid(from.x, step) / step);
+    const fy = Math.round(snapToGrid(from.y, step) / step);
+    if (!(fx === sx && fy === sy) && !(fx === gx && fy === gy)) {
+      blockedCellKeys.add(`${fx},${fy}`);
+    }
   }
-  const toLead = getPinLeadOutPoint(components, options?.toPin, step);
-  if (toLead) {
-    allowedCells.add(`${Math.round(toLead.x / step)},${Math.round(toLead.y / step)}`);
+  if (toStub && !pointsEqual(toStub, to)) {
+    const tx = Math.round(snapToGrid(to.x, step) / step);
+    const ty = Math.round(snapToGrid(to.y, step) / step);
+    if (!(tx === sx && ty === sy) && !(tx === gx && ty === gy)) {
+      blockedCellKeys.add(`${tx},${ty}`);
+    }
   }
 
-  // Hard-blocked cells for other-net pin tips (excluding start/goal)
-  const blockedCellKeys = new Set<string>();
+  // Hard-blocked cells for other-net pin tips (excluding routeStart/routeEnd)
   for (const bp of blockedPoints) {
     const bx = Math.round(bp.x / step);
     const by = Math.round(bp.y / step);
@@ -1763,13 +1830,13 @@ export function computeJunctionPoints(
   }));
   const pinRays = collectComponentPinRays(components);
 
-  // Candidate coordinates: all wire endpoints + all component pin tips
+  // Candidate coordinates: ALL wire vertices (endpoints + interior bend corners where
+  // overlapping segments diverge into a T-branch #3) + all component pin tips.
+  // Plain 2-wire '+' crossings (neither wire has a vertex there) are NOT candidates unless manual.
   const candidateMap = new Map<string, Point>();
   for (const poly of polylines) {
     if (poly.points.length < 2) continue;
-    const startPt = poly.points[0];
-    const endPt = poly.points[poly.points.length - 1];
-    for (const pt of [startPt, endPt]) {
+    for (const pt of poly.points) {
       const key = `${Math.round(pt.x)},${Math.round(pt.y)}`;
       if (!candidateMap.has(key)) {
         candidateMap.set(key, { x: Math.round(pt.x), y: Math.round(pt.y) });
