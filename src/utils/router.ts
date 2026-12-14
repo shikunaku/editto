@@ -101,11 +101,24 @@ export function buildDirectPolyline(
 function getComponentBodyLocalBounds(comp: CircuitComponent): Bounds | null {
   switch (comp.type) {
     case 'ic_frame':
-    case 'custom_ic':
     case 'text_label':
     case 'node_dot':
     case 'ic_terminal':
       return null;
+
+    case 'custom_ic': {
+      if (!comp.customICData) return null;
+      const hw = comp.customICData.bodyWidth / 2;
+      const hh = comp.customICData.bodyHeight / 2;
+      return {
+        minX: -hw,
+        minY: -hh,
+        maxX: hw,
+        maxY: hh,
+        width: comp.customICData.bodyWidth,
+        height: comp.customICData.bodyHeight,
+      };
+    }
 
     case 'ff_rs':
     case 'ff_d':
@@ -164,7 +177,8 @@ function getComponentBodyLocalBounds(comp: CircuitComponent): Bounds | null {
 
 export function getComponentObstacleRects(
   components: CircuitComponent[],
-  extraMargin: number = 0
+  extraMargin: number = 0,
+  exemptInteriorPoints?: Point[]
 ): Bounds[] {
   const rects: Bounds[] = [];
   for (const comp of components) {
@@ -189,6 +203,17 @@ export function getComponentObstacleRects(
       if (wx > maxX) maxX = wx;
       if (wy > maxY) maxY = wy;
     }
+
+    // For DIP/SIP custom_ic packages: if the wire is an INTERNAL circuit wire whose start or end
+    // lies strictly inside this package body (or on its inner pin edge), do not block the package
+    // itself so internal gates/FFs can be wired freely. For all external wires, block the full IC box.
+    if (comp.type === 'custom_ic' && exemptInteriorPoints && exemptInteriorPoints.length > 0) {
+      const hasInteriorEndpoint = exemptInteriorPoints.some(
+        (pt) => pt.x >= minX - 1 && pt.x <= maxX + 1 && pt.y >= minY - 1 && pt.y <= maxY + 1
+      );
+      if (hasInteriorEndpoint) continue;
+    }
+
     // Expand by extraMargin (and add slight top clearance when component label is shown)
     const labelTopExtra =
       extraMargin > 0 && comp.showLabel !== false && comp.label.trim().length > 0
@@ -379,11 +404,14 @@ function polylineHitsAnyObstacle(points: Point[], obstacles: Bounds[]): boolean 
   return false;
 }
 
-/** Optional lead-out cell immediately outside a component pin so A* can exit/enter cleanly */
-function getPinLeadOutPoint(
+/**
+ * Outward 1-grid stub point immediately outside a component pin along the pin's outward normal vector
+ * (rotated by the component's rotation). For custom_ic `_in` pins, points inward into the IC cavity.
+ */
+export function getPinLeadOutPoint(
   components: CircuitComponent[],
   pinRef: PinRef | null | undefined,
-  step: number
+  step: number = GRID_SIZE
 ): Point | null {
   if (!pinRef) return null;
   const comp = components.find((c) => c.id === pinRef.componentId);
@@ -393,16 +421,87 @@ function getPinLeadOutPoint(
   const pos = resolvePinPosition(components, pinRef.componentId, pinRef.pinId);
   if (!pos) return null;
 
-  const localDir: Point =
-    pin.side === 'left'
-      ? { x: -step, y: 0 }
-      : pin.side === 'right'
-        ? { x: step, y: 0 }
-        : pin.side === 'top'
-          ? { x: 0, y: -step }
-          : { x: 0, y: step };
+  const isCustomICInner = comp.type === 'custom_ic' && pin.id.endsWith('_in');
+  let localDir: Point;
+  if (pin.side === 'left') {
+    localDir = isCustomICInner ? { x: step, y: 0 } : { x: -step, y: 0 };
+  } else if (pin.side === 'right') {
+    localDir = isCustomICInner ? { x: -step, y: 0 } : { x: step, y: 0 };
+  } else if (pin.side === 'top') {
+    localDir = isCustomICInner ? { x: 0, y: step } : { x: 0, y: -step };
+  } else {
+    localDir = isCustomICInner ? { x: 0, y: -step } : { x: 0, y: step };
+  }
+
   const worldDir = rotatePoint(localDir, comp.rotation);
   return { x: pos.x + worldDir.x, y: pos.y + worldDir.y };
+}
+
+/**
+ * Check whether an existing wire polyline satisfies all clean-routing criteria:
+ * 1. Strictly orthogonal (no diagonal segments)
+ * 2. Does not intersect/penetrate any component body obstacle (including DIP-IC frames)
+ * 3. Does not pass over any unrelated component pin tip
+ * 4. Does not overlap parallelly with any other-net wire
+ * 5. Exits fromPin / enters toPin straight along the outward pin stub direction
+ */
+export function isWireCleanOrthogonal(
+  poly: Point[],
+  components: CircuitComponent[],
+  options: {
+    fromPin?: PinRef | null;
+    toPin?: PinRef | null;
+    forbiddenWires?: Wire[];
+    blockedPoints?: Point[];
+    gridSize?: number;
+  }
+): boolean {
+  if (poly.length < 2) return true;
+  if (!isPolylineStrictlyOrthogonal(poly)) return false;
+
+  const start = poly[0];
+  const end = poly[poly.length - 1];
+  const obstacles = getComponentObstacleRects(components, 0, [start, end]);
+  if (polylineHitsAnyObstacle(poly, obstacles)) return false;
+
+  const blocked = (options.blockedPoints ?? []).filter(
+    (bp) => !pointsEqual(bp, start, 1.5) && !pointsEqual(bp, end, 1.5)
+  );
+  if (blocked.length > 0 && polylineHitsAnyBlockedPoint(poly, blocked)) return false;
+
+  if (options.forbiddenWires && options.forbiddenWires.length > 0) {
+    const fSegs = collectWireSegments(options.forbiddenWires, components);
+    if (polylineOverlapsAnyWire(poly, fSegs)) return false;
+  }
+
+  // Verify outward pin stub direction at start and end pins
+  const step = options.gridSize ?? GRID_SIZE;
+  const fromStub = getPinLeadOutPoint(components, options.fromPin, step);
+  if (fromStub && !pointsEqual(fromStub, start)) {
+    const firstNext = poly[1];
+    const reqDx = fromStub.x - start.x;
+    const reqDy = fromStub.y - start.y;
+    const actDx = firstNext.x - start.x;
+    const actDy = firstNext.y - start.y;
+    // Dot product must be positive and cross product ~0 (first segment leaves straight outward)
+    if (reqDx * actDx + reqDy * actDy <= 0 || Math.abs(reqDx * actDy - reqDy * actDx) > 1) {
+      return false;
+    }
+  }
+
+  const toStub = getPinLeadOutPoint(components, options.toPin, step);
+  if (toStub && !pointsEqual(toStub, end)) {
+    const lastPrev = poly[poly.length - 2];
+    const reqDx = toStub.x - end.x;
+    const reqDy = toStub.y - end.y;
+    const actDx = lastPrev.x - end.x;
+    const actDy = lastPrev.y - end.y;
+    if (reqDx * actDx + reqDy * actDy <= 0 || Math.abs(reqDx * actDy - reqDy * actDx) > 1) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 /** Extract all polyline segments of existing wires for overlap avoidance & trimming */
@@ -642,14 +741,29 @@ export function routeOrthogonalAStar(
   const gridSize = options?.gridSize ?? GRID_SIZE;
   const preferHorizontal = options?.preferHorizontalFirst ?? true;
   const obstacleMargin = options?.strictAvoidance ? Math.min(gridSize * 0.5, 10) : 0;
-  const obstacles = getComponentObstacleRects(components, obstacleMargin);
+  const obstacles = getComponentObstacleRects(components, obstacleMargin, [from, to]);
   const wireSegs = options?.wires ? collectWireSegments(options.wires, components) : [];
   const forbiddenSegs = options?.forbiddenWires
     ? collectWireSegments(options.forbiddenWires, components)
     : [];
-  const blockedPoints = (options?.blockedPoints ?? []).filter(
+
+  // Always block all unrelated component pin tips (everything except `from` and `to`)
+  // so wires never pass across adjacent pins on ICs/gates and create unintended ● shorts.
+  const rawBlocked: Point[] = options?.blockedPoints ? [...options.blockedPoints] : [];
+  if (!options?.blockedPoints) {
+    for (const comp of components) {
+      for (const pin of getComponentPins(comp)) {
+        rawBlocked.push(getAbsolutePinPosition(comp, pin));
+      }
+    }
+  }
+  const blockedPoints = rawBlocked.filter(
     (bp) => !pointsEqual(bp, from, 1.5) && !pointsEqual(bp, to, 1.5)
   );
+
+  // Mandatory 1-grid outward pin stubs along each pin's outward normal vector
+  const fromStub = getPinLeadOutPoint(components, options?.fromPin, gridSize);
+  const toStub = getPinLeadOutPoint(components, options?.toPin, gridSize);
 
   const violatesHardConstraints = (poly: Point[]): boolean => {
     if (obstacles.length > 0 && polylineHitsAnyObstacle(poly, obstacles)) return true;
@@ -662,47 +776,81 @@ export function routeOrthogonalAStar(
     return false;
   };
 
-  // Fast path 0: If `from` and `to` are already axis-aligned and violate NO hard constraints,
-  // ALWAYS go straight (prevents U-shaped detours when both points sit on the same existing wire).
+  // Helper: check if straight line `a -> b` goes along the required outward direction of `stub`
+  const matchesStubDir = (pinPt: Point, stubPt: Point | null, nextPt: Point): boolean => {
+    if (!stubPt || pointsEqual(pinPt, stubPt)) return true;
+    const rdx = stubPt.x - pinPt.x;
+    const rdy = stubPt.y - pinPt.y;
+    const adx = nextPt.x - pinPt.x;
+    const ady = nextPt.y - pinPt.y;
+    return rdx * adx + rdy * ady > 0 && Math.abs(rdx * ady - rdy * adx) <= 1;
+  };
+
+  // Fast path 0: If `from` and `to` are already axis-aligned, respect both outward pin stubs,
+  // and violate NO hard constraints, ALWAYS go straight.
   const isStraight =
     Math.abs(from.x - to.x) <= EPS || Math.abs(from.y - to.y) <= EPS;
-  if (isStraight && !violatesHardConstraints([from, to])) {
+  if (
+    isStraight &&
+    matchesStubDir(from, fromStub, to) &&
+    matchesStubDir(to, toStub, from) &&
+    !violatesHardConstraints([from, to])
+  ) {
     return [to];
   }
 
-  const lPrimary = computeOrthogonalSegment(from, to, preferHorizontal);
-  const primaryHardBad = violatesHardConstraints([from, ...lPrimary]);
-  const primaryOverlapsWire =
-    wireSegs.length > 0 && polylineOverlapsAnyWire([from, ...lPrimary], wireSegs);
+  // Enforce mandatory 1-grid outward stubs: route from `routeStart` to `routeEnd`,
+  // then wrap with `from` at start and `to` at end.
+  const routeStart = fromStub ?? from;
+  const routeEnd = toStub ?? to;
 
-  if (!primaryHardBad && !primaryOverlapsWire) {
-    return lPrimary;
+  const wrapWithStubs = (innerFromStart: Point[]): Point[] => {
+    const full = simplifyOrthogonalPolyline([from, routeStart, ...innerFromStart, routeEnd, to]);
+    return full.slice(1);
+  };
+
+  if (pointsEqual(routeStart, routeEnd)) {
+    const wrapped = wrapWithStubs([]);
+    if (!violatesHardConstraints([from, ...wrapped])) {
+      return wrapped;
+    }
   }
 
-  const lAlt = computeOrthogonalSegment(from, to, !preferHorizontal);
-  const altHardBad = violatesHardConstraints([from, ...lAlt]);
+  const lPrimary = computeOrthogonalSegment(routeStart, routeEnd, preferHorizontal);
+  const primaryWrapped = wrapWithStubs(lPrimary);
+  const primaryHardBad = violatesHardConstraints([from, ...primaryWrapped]);
+  const primaryOverlapsWire =
+    wireSegs.length > 0 && polylineOverlapsAnyWire([from, ...primaryWrapped], wireSegs);
+
+  if (!primaryHardBad && !primaryOverlapsWire) {
+    return primaryWrapped;
+  }
+
+  const lAlt = computeOrthogonalSegment(routeStart, routeEnd, !preferHorizontal);
+  const altWrapped = wrapWithStubs(lAlt);
+  const altHardBad = violatesHardConstraints([from, ...altWrapped]);
   const altOverlapsWire =
-    wireSegs.length > 0 && polylineOverlapsAnyWire([from, ...lAlt], wireSegs);
+    wireSegs.length > 0 && polylineOverlapsAnyWire([from, ...altWrapped], wireSegs);
 
   if (!altHardBad && !altOverlapsWire) {
-    return lAlt;
+    return altWrapped;
   }
 
   // If neither L-route violates hard constraints (only soft same-net wire overlap), prefer the 1-bend L-route
-  if (!primaryHardBad) return lPrimary;
-  if (!altHardBad) return lAlt;
+  if (!primaryHardBad) return primaryWrapped;
+  if (!altHardBad) return altWrapped;
 
   // Choose an effective step size that keeps A* fast even across wide spans on 5px grid
-  const dist = Math.abs(to.x - from.x) + Math.abs(to.y - from.y);
+  const dist = Math.abs(routeEnd.x - routeStart.x) + Math.abs(routeEnd.y - routeStart.y);
   const step = dist > 900 && gridSize < 20 ? 20 : dist > 450 && gridSize < 10 ? 10 : gridSize;
 
-  const sx = Math.round(snapToGrid(from.x, step) / step);
-  const sy = Math.round(snapToGrid(from.y, step) / step);
-  const gx = Math.round(snapToGrid(to.x, step) / step);
-  const gy = Math.round(snapToGrid(to.y, step) / step);
+  const sx = Math.round(snapToGrid(routeStart.x, step) / step);
+  const sy = Math.round(snapToGrid(routeStart.y, step) / step);
+  const gx = Math.round(snapToGrid(routeEnd.x, step) / step);
+  const gy = Math.round(snapToGrid(routeEnd.y, step) / step);
 
   if (sx === gx && sy === gy) {
-    return [to];
+    return wrapWithStubs([]);
   }
 
   // Corridor search bounds padded around start, goal, and intersecting obstacles
@@ -912,11 +1060,11 @@ export function routeOrthogonalAStar(
     if (options?.strictAvoidance && (forbiddenSegs.length > 0 || blockedPoints.length > 0)) {
       return [];
     }
-    return lPrimary;
+    return primaryWrapped;
   }
 
-  // Reconstruct grid path and simplify to corner vertices
-  const rawPts: Point[] = [{ x: to.x, y: to.y }];
+  // Reconstruct grid path between routeStart and routeEnd, then wrap with outward stubs
+  const rawPts: Point[] = [{ x: routeEnd.x, y: routeEnd.y }];
   let traceKey: string | undefined = goalKey;
   while (traceKey) {
     const stepPrev = cameFrom.get(traceKey);
@@ -925,12 +1073,10 @@ export function routeOrthogonalAStar(
     traceKey = stepPrev.prevKey;
   }
   rawPts.reverse();
-  rawPts[0] = { x: from.x, y: from.y };
-  rawPts[rawPts.length - 1] = { x: to.x, y: to.y };
+  rawPts[0] = { x: routeStart.x, y: routeStart.y };
+  rawPts[rawPts.length - 1] = { x: routeEnd.x, y: routeEnd.y };
 
-  const simplified = simplifyOrthogonalPolyline(rawPts);
-  // Return all points after `from` (corners + `to`)
-  return simplified.slice(1);
+  return wrapWithStubs(rawPts.slice(1));
 }
 
 /**

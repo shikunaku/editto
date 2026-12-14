@@ -206,7 +206,7 @@ export const PageTabBar: React.FC = () => {
         </button>
 
         {isAddMenuOpen && (
-          <div className="absolute bottom-9 left-0 w-52 bg-white border border-slate-200 rounded-lg shadow-xl py-1 z-50">
+          <div className="absolute bottom-9 right-0 w-52 bg-white border border-slate-200 rounded-lg shadow-xl py-1 z-50">
             <button
               type="button"
               onClick={() => handleAddKind('circuit')}

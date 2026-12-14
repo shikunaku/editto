@@ -26,6 +26,8 @@ import {
 } from '../../utils/geometry';
 import {
   findSnappedPointOnWire,
+  getWirePolyline,
+  isPointOnSegment,
   wireIntersectsBounds,
 } from '../../utils/router';
 import { SymbolRenderer } from '../symbols/SymbolRenderer';
@@ -61,6 +63,16 @@ type DragState =
   | {
       kind: 'resize_frame';
       componentId: string;
+      hasMoved: boolean;
+    }
+  | {
+      kind: 'drag_wire_segment';
+      wireId: string;
+      segmentIndex: number;
+      orientation: 'horizontal' | 'vertical';
+      startWorldX: number;
+      startWorldY: number;
+      lastSnappedDelta: number;
       hasMoved: boolean;
     }
   | {
@@ -102,6 +114,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
     addWireWaypoint,
     finishWire,
     cancelWire,
+    slideWireSegment,
     toggleManualJunction,
   } = useCircuitStore();
 
@@ -316,6 +329,39 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
           return;
         }
 
+        if (dragState.kind === 'drag_wire_segment') {
+          const totalSnappedDelta = snapToGrid(
+            dragState.orientation === 'horizontal'
+              ? world.y - dragState.startWorldY
+              : world.x - dragState.startWorldX,
+            gridSize
+          );
+          const stepDelta = totalSnappedDelta - dragState.lastSnappedDelta;
+          if (stepDelta !== 0) {
+            if (!dragState.hasMoved) {
+              pushHistorySnapshot();
+            }
+            slideWireSegment(
+              dragState.wireId,
+              dragState.segmentIndex,
+              dragState.orientation,
+              stepDelta
+            );
+            // If sliding segment 0 inserted a dogleg at index 0, follow the slid segment at index 1
+            const nextSegIdx =
+              !dragState.hasMoved && dragState.segmentIndex === 0
+                ? 1
+                : dragState.segmentIndex;
+            setDragState({
+              ...dragState,
+              segmentIndex: nextSegIdx,
+              lastSnappedDelta: totalSnappedDelta,
+              hasMoved: true,
+            });
+          }
+          return;
+        }
+
         if (dragState.kind === 'resize_frame') {
           const comp = project.components.find((c) => c.id === dragState.componentId);
           if (comp && comp.frameData) {
@@ -410,6 +456,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       project.components,
       project.wires,
       pushHistorySnapshot,
+      slideWireSegment,
       updateComponent,
       zoom,
     ]
@@ -538,7 +585,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
         return;
       }
 
-      // 5. Hit-test existing wire grid point
+      // 5. Hit-test existing wire grid point (unselected wire -> start T-branch; selected -> drag handled in handleSelectWire)
       const wireSnap = findSnappedPointOnWire(
         project.wires,
         project.components,
@@ -551,11 +598,9 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
           toggleSelection(wireSnap.wire.id);
           return;
         }
-        if (selectedIds.length === 1 && selectedIds[0] === wireSnap.wire.id) {
+        if (!selectedIds.includes(wireSnap.wire.id)) {
           startWire(null, wireSnap.point);
-          return;
         }
-        selectSingle(wireSnap.wire.id);
         return;
       }
 
@@ -753,6 +798,35 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       }
 
       const world = clientToWorld(e.clientX, e.clientY);
+
+      // Selected wire: dragging a segment slides it parallelly (no accidental T-branch)
+      if (selectedIds.includes(wireId)) {
+        const wire = project.wires.find((w) => w.id === wireId);
+        if (wire && !wire.isDiagonal) {
+          const pts = getWirePolyline(wire, project.components);
+          for (let i = 0; i < pts.length - 1; i++) {
+            if (!isPointOnSegment(world, pts[i], pts[i + 1], 10)) continue;
+            const isHoriz = Math.abs(pts[i].y - pts[i + 1].y) <= 1;
+            const isVert = Math.abs(pts[i].x - pts[i + 1].x) <= 1;
+            if (isHoriz || isVert) {
+              setDragState({
+                kind: 'drag_wire_segment',
+                wireId,
+                segmentIndex: i,
+                orientation: isHoriz ? 'horizontal' : 'vertical',
+                startWorldX: world.x,
+                startWorldY: world.y,
+                lastSnappedDelta: 0,
+                hasMoved: false,
+              });
+              return;
+            }
+          }
+        }
+        return;
+      }
+
+      // Unselected wire: clicking on the wire immediately starts a T-junction branch
       const wireSnap = findSnappedPointOnWire(
         project.wires,
         project.components,
@@ -761,13 +835,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
         10
       );
       const branchPoint = wireSnap ? wireSnap.point : snapPointToGrid(world, gridSize);
-
-      // If this single wire is already selected, clicking on the wire starts a T-junction branch
-      if (selectedIds.length === 1 && selectedIds[0] === wireId) {
-        startWire(null, branchPoint);
-        return;
-      }
-      selectSingle(wireId);
+      startWire(null, branchPoint);
     },
     [
       activeWireDraft,
@@ -835,9 +903,13 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
           ? 'crosshair'
           : dragState?.kind === 'move_group'
             ? 'move'
-            : placingType || activeWireDraft || hoveredPin
-              ? 'crosshair'
-              : 'default';
+            : dragState?.kind === 'drag_wire_segment'
+              ? dragState.orientation === 'horizontal'
+                ? 'ns-resize'
+                : 'ew-resize'
+              : placingType || activeWireDraft || hoveredPin
+                ? 'crosshair'
+                : 'default';
 
   const isEmpty = project.components.length === 0 && project.wires.length === 0;
 
