@@ -43,11 +43,13 @@ import { createDefaultTruthTableData } from '../utils/logicEvaluator';
 import {
   alignWireStartForStraightT,
   computeDraftSegmentPoints,
+  computeElectricalNetIds,
   getWireEndpoints,
   getWirePolyline,
   isPointOnSegment,
   isPolylineStrictlyOrthogonal,
   pointsEqual,
+  polylineHitsAnyBlockedPoint,
   routeOrthogonalAStar,
   simplifyOrthogonalPolyline,
   trimWirePolylineAgainstExisting,
@@ -1373,39 +1375,114 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       const target = state.project.components.find((c) => c.id === id);
       if (!target || target.type === 'ic_frame') return state;
 
+      const activePage = state.project.pages.find(
+        (p) => p.id === state.project.activePageId
+      );
+      const manualJunctions = activePage?.manualJunctions ?? [];
+      const gridSize = state.project.settings.grid.gridSize;
+
+      // Capture pre-rotation electrical net IDs so re-routing never short-circuits other nets
+      const { wireNetId, allPins: prevPins } = computeElectricalNetIds(
+        state.project.wires,
+        state.project.components,
+        manualJunctions
+      );
+      const pinKeyNetId = new Map<string, number>();
+      for (const p of prevPins) pinKeyNetId.set(p.key, p.netId);
+
       const nextComponents = state.project.components.map((c) =>
         c.id === id ? { ...c, rotation: nextRotation(c.rotation) } : c
       );
-      const nextWires = syncWiresForComponents(state.project.wires, nextComponents);
+      const synced = syncWiresForComponents(state.project.wires, nextComponents);
+
+      // Re-route non-diagonal wires connected to the rotated component into clean 90° paths
+      const nextPins = computeElectricalNetIds(
+        synced,
+        nextComponents,
+        manualJunctions
+      ).allPins;
+
+      const committed: Wire[] = [];
+      const connectedIndices: number[] = [];
+      for (let i = 0; i < synced.length; i++) {
+        const w = synced[i];
+        const attached =
+          !w.isDiagonal &&
+          (w.fromPin?.componentId === id || w.toPin?.componentId === id);
+        if (attached) {
+          connectedIndices.push(i);
+        } else {
+          committed.push(w);
+        }
+      }
+
+      const resultWires = [...synced];
+      for (const idx of connectedIndices) {
+        const w = synced[idx];
+        const myNetId = wireNetId.get(w.id);
+        const { start, end } = getWireEndpoints(w, nextComponents);
+        const otherNetWires = committed.filter(
+          (cw) => myNetId === undefined || wireNetId.get(cw.id) !== myNetId
+        );
+        const sameNetWires = committed.filter(
+          (cw) => myNetId !== undefined && wireNetId.get(cw.id) === myNetId
+        );
+        const blockedPinPts = nextPins
+          .filter((p) => {
+            const origNet = pinKeyNetId.get(p.key);
+            return myNetId === undefined || origNet !== myNetId;
+          })
+          .map((p) => p.point);
+
+        const routed = routeOrthogonalAStar(start, end, nextComponents, {
+          wires: sameNetWires,
+          forbiddenWires: otherNetWires,
+          blockedPoints: blockedPinPts,
+          strictAvoidance: true,
+          gridSize,
+          fromPin: w.fromPin,
+          toPin: w.toPin,
+        });
+        if (routed.length > 0) {
+          const clean = simplifyOrthogonalPolyline([start, ...routed]);
+          const updatedWire: Wire = {
+            ...w,
+            fromPoint: clean[0],
+            toPoint: clean[clean.length - 1],
+            waypoints: clean.slice(1, -1),
+            directSegments: true,
+          };
+          resultWires[idx] = updatedWire;
+          committed.push(updatedWire);
+        } else {
+          committed.push(w);
+        }
+      }
 
       return {
         past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
         future: [],
-        project: withActivePageData(state.project, nextComponents, nextWires),
+        project: withActivePageData(state.project, nextComponents, resultWires),
       };
     }),
 
-  rotateSelection: () =>
-    set((state) => {
-      const selectedSet = new Set(state.selectedIds);
-      const selectedComps = state.project.components.filter((c) =>
-        selectedSet.has(c.id)
-      );
-      if (selectedComps.length === 0) return state;
+  rotateSelection: () => {
+    const preState = get();
+    const selectedSet = new Set(preState.selectedIds);
+    const selectedComps = preState.project.components.filter((c) =>
+      selectedSet.has(c.id)
+    );
+    if (selectedComps.length === 0) return;
 
-      if (selectedComps.length === 1) {
-        const target = selectedComps[0];
-        if (target.type === 'ic_frame') return state;
-        const nextComponents = state.project.components.map((c) =>
-          c.id === target.id ? { ...c, rotation: nextRotation(c.rotation) } : c
-        );
-        const nextWires = syncWiresForComponents(state.project.wires, nextComponents);
-        return {
-          past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneSnapshot(state.project)],
-          future: [],
-          project: withActivePageData(state.project, nextComponents, nextWires),
-        };
-      }
+    if (selectedComps.length === 1) {
+      get().rotateComponent(selectedComps[0].id);
+      return;
+    }
+
+    set((state) => {
+      const selSet = new Set(state.selectedIds);
+      const selComps = state.project.components.filter((c) => selSet.has(c.id));
+      if (selComps.length <= 1) return state;
 
       const gridSize = state.project.settings.grid.gridSize;
       let minX = Infinity;
@@ -1413,7 +1490,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       let maxX = -Infinity;
       let maxY = -Infinity;
 
-      for (const comp of selectedComps) {
+      for (const comp of selComps) {
         const b = getComponentWorldBounds(comp);
         if (b.minX < minX) minX = b.minX;
         if (b.minY < minY) minY = b.minY;
@@ -1484,7 +1561,8 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         future: [],
         project: withActivePageData(state.project, nextComponents, nextWires),
       };
-    }),
+    });
+  },
 
   updateComponent: (id, patch, recordHistory = true) =>
     set((state) => {
@@ -1784,42 +1862,113 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
           ? new Set(selectedWireIds)
           : new Set(allWires.map((w) => w.id));
 
+    const activePage = state.project.pages.find(
+      (p) => p.id === state.project.activePageId
+    );
+    const manualJunctions = activePage?.manualJunctions ?? [];
     const gridSize = state.project.settings.grid.gridSize;
     const components = state.project.components;
+
+    // 1. Snapshot electrical net IDs BEFORE beautification so we NEVER short-circuit distinct nets
+    const { wireNetId, allPins } = computeElectricalNetIds(
+      allWires,
+      components,
+      manualJunctions
+    );
+
+    // 2. Keep static (diagonal or non-target) wires fixed first; temporarily release target wires
+    //    and re-route them sequentially while registering each committed route into the obstacle map.
+    const staticWires: Wire[] = [];
+    const targetIndices: number[] = [];
+    for (let i = 0; i < allWires.length; i++) {
+      const w = allWires[i];
+      if (targetSet.has(w.id) && !w.isDiagonal) {
+        targetIndices.push(i);
+      } else {
+        staticWires.push(w);
+      }
+    }
+
+    if (targetIndices.length === 0) return 0;
+
+    const committedWires: Wire[] = [...staticWires];
+    const nextWires: Wire[] = [...allWires];
     let updatedCount = 0;
 
-    const nextWires = allWires.map((wire) => {
-      if (!targetSet.has(wire.id) || wire.isDiagonal) return wire;
-
+    for (const idx of targetIndices) {
+      const wire = allWires[idx];
+      const myNetId = wireNetId.get(wire.id);
       const { start, end } = getWireEndpoints(wire, components);
-      if (pointsEqual(start, end)) return wire;
+      if (pointsEqual(start, end)) {
+        committedWires.push(wire);
+        continue;
+      }
 
-      const otherWires = allWires.filter((w) => w.id !== wire.id);
+      // All pins belonging to OTHER nets (plus any non-start/non-end pin on a different net)
+      // are strictly blocked so wires never pass over unrelated pins (#8)
+      const blockedPinPoints = allPins
+        .filter((p) => {
+          if (pointsEqual(p.point, start, 1.5) || pointsEqual(p.point, end, 1.5)) {
+            return false;
+          }
+          return myNetId === undefined || p.netId !== myNetId;
+        })
+        .map((p) => p.point);
+
+      // Committed wires belonging to OTHER nets: parallel overlap is strictly forbidden (#7, #9)
+      const otherNetWires = committedWires.filter(
+        (cw) => myNetId === undefined || wireNetId.get(cw.id) !== myNetId
+      );
+      const sameNetWires = committedWires.filter(
+        (cw) => myNetId !== undefined && wireNetId.get(cw.id) === myNetId
+      );
+
       const routed = routeOrthogonalAStar(start, end, components, {
-        wires: otherWires,
+        wires: sameNetWires,
+        forbiddenWires: otherNetWires,
+        blockedPoints: blockedPinPoints,
+        strictAvoidance: true,
         gridSize,
         fromPin: wire.fromPin,
         toPin: wire.toPin,
       });
+
+      // If strict A* found no short-free path, keep the original wire safely unchanged
+      if (routed.length === 0) {
+        committedWires.push(wire);
+        continue;
+      }
+
       const simplified = simplifyOrthogonalPolyline([start, ...routed]);
-      if (simplified.length < 2) return wire;
+      if (
+        simplified.length < 2 ||
+        polylineHitsAnyBlockedPoint(simplified, blockedPinPoints)
+      ) {
+        committedWires.push(wire);
+        continue;
+      }
 
-      const nextWaypoints = simplified.slice(1, -1);
       const prevPoly = getWirePolyline(wire, components);
-      const sameLength = prevPoly.length === simplified.length;
       const unchanged =
-        sameLength && prevPoly.every((p, i) => pointsEqual(p, simplified[i], 0.5));
-      if (unchanged) return wire;
+        prevPoly.length === simplified.length &&
+        prevPoly.every((p, i) => pointsEqual(p, simplified[i], 0.5));
 
-      updatedCount += 1;
-      return {
+      if (unchanged) {
+        committedWires.push(wire);
+        continue;
+      }
+
+      const updatedWire: Wire = {
         ...wire,
         fromPoint: simplified[0],
         toPoint: simplified[simplified.length - 1],
-        waypoints: nextWaypoints,
+        waypoints: simplified.slice(1, -1),
         directSegments: true,
       };
-    });
+      nextWires[idx] = updatedWire;
+      committedWires.push(updatedWire);
+      updatedCount += 1;
+    }
 
     if (updatedCount === 0) return 0;
 

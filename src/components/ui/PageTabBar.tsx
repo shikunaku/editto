@@ -92,7 +92,7 @@ export const PageTabBar: React.FC = () => {
 
   return (
     <div className="relative h-9 bg-slate-100 border-t border-slate-200 px-2 flex items-center gap-1 shrink-0 select-none z-20">
-      <div className="flex items-center gap-1 overflow-x-auto min-w-0">
+      <div className="flex items-center gap-1 overflow-x-auto flex-1 min-w-0 py-0.5">
         {project.pages.map((page, index) => {
           const isActive = page.id === project.activePageId;
           const isEditing = editingPageId === page.id;
@@ -116,7 +116,7 @@ export const PageTabBar: React.FC = () => {
               onDragEnd={() => setDragIndex(null)}
               onClick={() => switchPage(page.id)}
               onDoubleClick={() => startRename(page.id, page.name)}
-              className={`group flex items-center gap-1.5 h-7 px-2.5 rounded-t-md border text-xs transition-colors cursor-pointer shrink-0 ${
+              className={`group flex items-center gap-1.5 h-7 min-w-[116px] px-2.5 rounded-t-md border text-xs transition-colors cursor-pointer shrink-0 ${
                 isActive
                   ? 'bg-white border-slate-300 border-b-white text-slate-900 font-semibold shadow-2xs -mb-[1px]'
                   : 'bg-slate-200/60 border-transparent text-slate-600 hover:bg-slate-200 hover:text-slate-900'
@@ -143,7 +143,7 @@ export const PageTabBar: React.FC = () => {
                   className="w-28 px-1 py-0 text-xs bg-white border border-blue-400 rounded text-slate-900 focus:outline-none"
                 />
               ) : (
-                <span className="max-w-[140px] truncate">{page.name}</span>
+                <span className="max-w-[180px] truncate whitespace-nowrap">{page.name}</span>
               )}
 
               {/* Duplicate & Delete controls on active or hovered tab */}

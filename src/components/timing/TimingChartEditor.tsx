@@ -101,7 +101,18 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
     signalId: string;
     value: TimingLevel;
   } | null>(null);
-  const [hazardBoundaryInput, setHazardBoundaryInput] = useState<number>(10);
+  const [hazardBoundaryInput, setHazardBoundaryInput] = useState<number>(
+    Math.min(10, Math.max(1, chartData.stepCount - 1))
+  );
+  const [draftSteps, setDraftSteps] = useState<string>(String(chartData.stepCount));
+
+  // Keep draftSteps & hazardBoundaryInput synced when stepCount changes (e.g. slider / page switch / undo)
+  useEffect(() => {
+    setDraftSteps(String(chartData.stepCount));
+    setHazardBoundaryInput((prev) =>
+      Math.max(1, Math.min(Math.max(1, chartData.stepCount - 1), prev))
+    );
+  }, [chartData.stepCount]);
 
   // Keep selectedSignalId valid when switching pages or deleting rows
   useEffect(() => {
@@ -144,7 +155,8 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
   };
 
   const handleToggleHazard = (signalId: string, boundaryIdx: number) => {
-    const clamped = Math.max(0, Math.min(chartData.stepCount, Math.round(boundaryIdx)));
+    const maxBoundary = Math.max(1, chartData.stepCount - 1);
+    const clamped = Math.max(1, Math.min(maxBoundary, Math.round(boundaryIdx)));
     const nextSignals = chartData.signals.map((sig) => {
       if (sig.id !== signalId) return sig;
       const existing = sig.hazards ?? [];
@@ -206,7 +218,8 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
   const handleStepCountChange = (nextCount: number) => {
     const clamped = Math.max(8, Math.min(64, Math.round(nextCount)));
     const nextSignals = chartData.signals.map((sig) => {
-      const trimmedHazards = sig.hazards?.filter((b) => b <= clamped);
+      // Remove any hazard boundaries outside valid interior range (1 .. clamped - 1)
+      const trimmedHazards = sig.hazards?.filter((b) => b > 0 && b < clamped);
       if (sig.values.length === clamped) {
         return trimmedHazards ? { ...sig, hazards: trimmedHazards } : sig;
       }
@@ -234,6 +247,19 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
       signals: nextSignals,
       guides: nextGuides,
     });
+  };
+
+  const commitDraftSteps = () => {
+    const parsed = Number(draftSteps.trim());
+    if (!draftSteps.trim() || Number.isNaN(parsed)) {
+      setDraftSteps(String(chartData.stepCount));
+      return;
+    }
+    const clamped = Math.max(8, Math.min(64, Math.round(parsed)));
+    setDraftSteps(String(clamped));
+    if (clamped !== chartData.stepCount) {
+      handleStepCountChange(clamped);
+    }
   };
 
   const handleAddSignal = () => {
@@ -521,7 +547,7 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
 
                     {/* Hazard / Glitch Spike Pulses (0 -> 1 -> 0 thin spike at step boundary) */}
                     {(sig.hazards ?? []).map((bIdx) => {
-                      if (bIdx < 0 || bIdx > stepCount) return null;
+                      if (bIdx <= 0 || bIdx >= stepCount) return null;
                       const hx = labelColW + bIdx * stepWidth;
                       const yLow = rowTop + rowHeight - 7;
                       const yHigh = rowTop + 7;
@@ -611,10 +637,16 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
                   type="number"
                   min={8}
                   max={64}
-                  value={stepCount}
-                  onChange={(e) =>
-                    handleStepCountChange(Number(e.target.value) || 8)
-                  }
+                  value={draftSteps}
+                  onChange={(e) => setDraftSteps(e.target.value)}
+                  onBlur={commitDraftSteps}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitDraftSteps();
+                      e.currentTarget.blur();
+                    }
+                  }}
                   className="w-12 px-1.5 py-0.5 text-xs border border-slate-300 rounded text-center tabular-nums"
                 />
               </div>
@@ -765,16 +797,19 @@ export const TimingChartEditor: React.FC<TimingChartEditorProps> = ({
                 <div className="flex items-center gap-1">
                   <input
                     type="number"
-                    min={0}
-                    max={stepCount}
+                    min={1}
+                    max={Math.max(1, stepCount - 1)}
                     value={hazardBoundaryInput}
                     onChange={(e) =>
                       setHazardBoundaryInput(
-                        Math.max(0, Math.min(stepCount, Number(e.target.value) || 0))
+                        Math.max(
+                          1,
+                          Math.min(Math.max(1, stepCount - 1), Number(e.target.value) || 1)
+                        )
                       )
                     }
                     className="w-14 px-1.5 py-1 text-[11px] bg-white border border-blue-200 rounded text-center tabular-nums"
-                    title="ハザードを挿入するステップ境界番号 (0〜ステップ数)"
+                    title={`ハザードを挿入するステップ境界番号 (1〜${Math.max(1, stepCount - 1)})`}
                   />
                   <button
                     type="button"

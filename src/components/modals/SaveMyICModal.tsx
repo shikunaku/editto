@@ -25,24 +25,17 @@ export const SaveMyICModal: React.FC = () => {
 
   useEffect(() => {
     if (!isSaveMyICModalOpen) return;
-    const state = useCircuitStore.getState();
-    const selSet = new Set(state.selectedIds);
-    const primaryIC = state.project.components.find(
-      (c) => selSet.has(c.id) && c.type === 'custom_ic'
-    );
-    const suggested =
-      primaryIC?.value?.trim() ||
-      primaryIC?.customICData?.modelName?.trim() ||
-      'マイIC';
-    setName(suggested);
+    setName('');
     setDescription('');
   }, [isSaveMyICModalOpen]);
 
   if (!isSaveMyICModalOpen) return null;
 
+  const isNameValid = name.trim().length > 0;
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!isNameValid) return;
     const saved = saveSelectionAsMyIC(name.trim(), description.trim() || undefined);
     if (saved) {
       showToast(`「${saved.name}」をマイICパレットに登録しました`, 'success');
@@ -81,13 +74,21 @@ export const SaveMyICModal: React.FC = () => {
             </span>
             <input
               type="text"
-              required
               autoFocus
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="例: 74LS540 (シュミット8ch), 74LS76 (JK-FF×2)"
-              className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className={`w-full px-3 py-2 text-xs border rounded-md focus:outline-none focus:ring-2 ${
+                isNameValid
+                  ? 'border-slate-300 focus:ring-blue-500'
+                  : 'border-red-300 focus:ring-red-400'
+              }`}
             />
+            {!isNameValid && (
+              <p className="text-[11px] text-red-600 font-medium">
+                プリセット名を入力してください
+              </p>
+            )}
           </label>
 
           <label className="space-y-1 block">
@@ -117,7 +118,8 @@ export const SaveMyICModal: React.FC = () => {
             </button>
             <button
               type="submit"
-              className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-xs"
+              disabled={!isNameValid}
+              className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-semibold shadow-xs transition-colors"
             >
               マイICに登録
             </button>

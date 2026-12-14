@@ -798,63 +798,63 @@ export const PropertyPanel: React.FC<PropertyPanelProps> = ({
             <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-2">
               <p className="text-xs font-semibold text-slate-700">操作・ショートカット</p>
               <ul className="space-y-1.5 text-[11px] text-slate-600">
-                <li className="flex justify-between">
-                  <span>範囲選択</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="truncate">範囲選択</span>
+                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     左ドラッグ
                   </kbd>
                 </li>
-                <li className="flex justify-between">
-                  <span>複数選択に追加/解除</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="truncate">複数選択に追加/解除</span>
+                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     Shift+Click
                   </kbd>
                 </li>
-                <li className="flex justify-between">
-                  <span>90°時計回り回転</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="truncate">90°時計回り回転</span>
+                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     R
                   </kbd>
                 </li>
-                <li className="flex justify-between">
-                  <span>選択を削除</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="truncate">選択を削除</span>
+                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     Del / BS
                   </kbd>
                 </li>
-                <li className="flex justify-between">
-                  <span>元に戻す / やり直し</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="truncate">元に戻す / やり直し</span>
+                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     Ctrl+Z / Y
                   </kbd>
                 </li>
-                <li className="flex justify-between">
-                  <span>Word用コピー</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="truncate">Word用コピー</span>
+                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     Ctrl+C
                   </kbd>
                 </li>
-                <li className="flex justify-between">
-                  <span>選択 / 手のひらツール</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="truncate">選択 / 手のひらツール</span>
+                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     V / H
                   </kbd>
                 </li>
-                <li className="flex justify-between">
-                  <span>グリッド間隔切替</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="truncate">グリッド間隔切替</span>
+                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     G
                   </kbd>
                 </li>
-                <li className="flex justify-between">
-                  <span>ズーム</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="truncate">ズーム</span>
+                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     Ctrl+ホイール
                   </kbd>
                 </li>
-                <li className="flex justify-between">
-                  <span>画面移動（上下左右）</span>
-                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px]">
+                <li className="flex items-center justify-between gap-2">
+                  <span className="truncate">画面移動（上下左右）</span>
+                  <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-300 rounded text-[10px] whitespace-nowrap shrink-0">
                     ホイール / Shift
                   </kbd>
                 </li>

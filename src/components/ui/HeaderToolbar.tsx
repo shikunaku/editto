@@ -120,46 +120,58 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
 
         <div className="h-6 w-px bg-slate-200 mx-0.5 hidden md:block" />
 
-        {/* Select (V) / Hand Pan (H) / Text Label (A) Tool Toggle */}
-        <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 shrink-0">
+        {/* Select (V) / Hand Pan (H) / Text Label (A) Tool Toggle (circuit pages only) */}
+        <div
+          className={`flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 shrink-0 transition-opacity ${
+            !isCircuitPage ? 'opacity-40 pointer-events-none' : ''
+          }`}
+          aria-disabled={!isCircuitPage}
+        >
           <button
             type="button"
+            disabled={!isCircuitPage}
             onClick={() => {
               setPlacingComponent(null);
               setActiveTool('select');
             }}
             className={`p-1.5 rounded-md transition-colors ${
-              activeTool === 'select' && placingType !== 'text_label'
+              isCircuitPage && activeTool === 'select' && placingType !== 'text_label'
                 ? 'bg-white text-blue-600 shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
-            title="選択ツール (V)"
+            title={isCircuitPage ? '選択ツール (V)' : '回路図ページのみ使用可能'}
           >
             <MousePointer2 className="w-4 h-4" />
           </button>
           <button
             type="button"
+            disabled={!isCircuitPage}
             onClick={() => setActiveTool('pan')}
             className={`p-1.5 rounded-md transition-colors ${
-              activeTool === 'pan'
+              isCircuitPage && activeTool === 'pan'
                 ? 'bg-white text-blue-600 shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
-            title="手のひらツール (H)"
+            title={isCircuitPage ? '手のひらツール (H)' : '回路図ページのみ使用可能'}
           >
             <Hand className="w-4 h-4" />
           </button>
           <button
             type="button"
+            disabled={!isCircuitPage}
             onClick={() =>
               setPlacingComponent(placingType === 'text_label' ? null : 'text_label')
             }
             className={`px-2 py-1 rounded-md text-xs font-serif font-bold transition-colors ${
-              placingType === 'text_label'
+              isCircuitPage && placingType === 'text_label'
                 ? 'bg-white text-blue-600 shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
             }`}
-            title="テキストラベル配置（~Qで上線、Cp_0で下付き文字）"
+            title={
+              isCircuitPage
+                ? 'テキストラベル配置（~Qで上線、Cp_0で下付き文字）'
+                : '回路図ページのみ使用可能'
+            }
           >
             A
           </button>
@@ -189,30 +201,34 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
           </button>
           <button
             type="button"
+            disabled={!isCircuitPage}
             onClick={() => updateGridSettings({ showGrid: !grid.showGrid })}
-            className={`p-1.5 rounded-md transition-colors ${
-              grid.showGrid
+            className={`p-1.5 rounded-md transition-colors disabled:opacity-35 disabled:pointer-events-none ${
+              isCircuitPage && grid.showGrid
                 ? 'bg-blue-50 text-blue-700'
                 : 'text-slate-500 hover:bg-slate-100'
             }`}
-            title="グリッド表示切替"
+            title={isCircuitPage ? 'グリッド表示切替' : '回路図ページのみ使用可能'}
           >
             <Grid className="w-4 h-4" />
           </button>
-          {isCircuitPage && (
-            <button
-              type="button"
-              onClick={handleBeautifyWires}
-              disabled={project.wires.length === 0}
-              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-35 disabled:hover:bg-transparent transition-colors"
-              title="配線を自動整形（選択配線がある場合は選択範囲のみ、未選択時はページ全体の非斜線ワイヤーを直角に引き直し）"
-            >
-              <Wand2 className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">配線を整形</span>
-            </button>
-          )}
           <button
             type="button"
+            onClick={handleBeautifyWires}
+            disabled={!isCircuitPage || project.wires.length === 0}
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-35 disabled:pointer-events-none disabled:hover:bg-transparent transition-colors"
+            title={
+              isCircuitPage
+                ? '配線を自動整形（選択配線がある場合は選択範囲のみ、未選択時はページ全体の非斜線ワイヤーを直角に引き直し）'
+                : '回路図ページのみ使用可能'
+            }
+          >
+            <Wand2 className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">配線を整形</span>
+          </button>
+          <button
+            type="button"
+            disabled={!isCircuitPage}
             onClick={() => {
               if (
                 project.components.length === 0 &&
@@ -227,8 +243,8 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
                 clearCanvas();
               }
             }}
-            className="p-1.5 rounded-md text-slate-500 hover:bg-red-50 hover:text-red-600 transition-colors"
-            title="現在のページを全消去"
+            className="p-1.5 rounded-md text-slate-500 hover:bg-red-50 hover:text-red-600 disabled:opacity-35 disabled:pointer-events-none transition-colors"
+            title={isCircuitPage ? '現在のページを全消去' : '回路図ページのみ使用可能'}
           >
             <Trash2 className="w-4 h-4" />
           </button>

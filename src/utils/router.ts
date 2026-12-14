@@ -162,7 +162,10 @@ function getComponentBodyLocalBounds(comp: CircuitComponent): Bounds | null {
   }
 }
 
-export function getComponentObstacleRects(components: CircuitComponent[]): Bounds[] {
+export function getComponentObstacleRects(
+  components: CircuitComponent[],
+  extraMargin: number = 0
+): Bounds[] {
   const rects: Bounds[] = [];
   for (const comp of components) {
     const local = getComponentBodyLocalBounds(comp);
@@ -186,9 +189,173 @@ export function getComponentObstacleRects(components: CircuitComponent[]): Bound
       if (wx > maxX) maxX = wx;
       if (wy > maxY) maxY = wy;
     }
-    rects.push({ minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY });
+    // Expand by extraMargin (and add slight top clearance when component label is shown)
+    const labelTopExtra =
+      extraMargin > 0 && comp.showLabel !== false && comp.label.trim().length > 0
+        ? Math.min(extraMargin, 10)
+        : 0;
+    const mMinX = minX - extraMargin;
+    const mMinY = minY - extraMargin - labelTopExtra;
+    const mMaxX = maxX + extraMargin;
+    const mMaxY = maxY + extraMargin;
+    rects.push({
+      minX: mMinX,
+      minY: mMinY,
+      maxX: mMaxX,
+      maxY: mMaxY,
+      width: mMaxX - mMinX,
+      height: mMaxY - mMinY,
+    });
   }
   return rects;
+}
+
+/** Check if any segment in `points` passes over any blocked point (e.g. another net's pin tip) */
+export function polylineHitsAnyBlockedPoint(
+  points: Point[],
+  blockedPoints: Point[]
+): boolean {
+  if (blockedPoints.length === 0 || points.length < 2) return false;
+  for (const bp of blockedPoints) {
+    for (let i = 0; i < points.length - 1; i++) {
+      if (isPointOnSegment(bp, points[i], points[i + 1], 1.5)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Compute electrical net IDs for all wires and pins BEFORE routing/beautification,
+ * using the exact same junction & endpoint connectivity rules as logicEvaluator.
+ * Used to guarantee beautifyWires & rotation routing NEVER short-circuit distinct nets.
+ */
+export function computeElectricalNetIds(
+  wires: Wire[],
+  components: CircuitComponent[],
+  manualJunctions: Point[] = []
+): {
+  wireNetId: Map<string, number>;
+  pinNetId: Map<string, number>;
+  allPins: Array<{ key: string; componentId: string; pinId: string; point: Point; netId: number }>;
+} {
+  const pinList: Array<{ key: string; componentId: string; pinId: string; point: Point }> = [];
+  for (const comp of components) {
+    for (const pin of getComponentPins(comp)) {
+      pinList.push({
+        key: `${comp.id}:${pin.id}`,
+        componentId: comp.id,
+        pinId: pin.id,
+        point: getAbsolutePinPosition(comp, pin),
+      });
+    }
+  }
+
+  const wirePolys = wires.map((w, i) => ({
+    nodeIdx: pinList.length + i,
+    wire: w,
+    points: getWirePolyline(w, components),
+  }));
+
+  const total = pinList.length + wirePolys.length;
+  const parent = Array.from({ length: total }, (_, i) => i);
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const union = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[ra] = rb;
+  };
+
+  // 1. Touching pins
+  for (let i = 0; i < pinList.length; i++) {
+    for (let j = i + 1; j < pinList.length; j++) {
+      if (pointsEqual(pinList[i].point, pinList[j].point, 2.5)) {
+        union(i, j);
+      }
+    }
+  }
+
+  // 2. Wire endpoint-to-endpoint joins
+  for (let i = 0; i < wirePolys.length; i++) {
+    const pa = wirePolys[i].points;
+    if (pa.length < 2) continue;
+    const endsA = [pa[0], pa[pa.length - 1]];
+    for (let j = i + 1; j < wirePolys.length; j++) {
+      const pb = wirePolys[j].points;
+      if (pb.length < 2) continue;
+      const endsB = [pb[0], pb[pb.length - 1]];
+      let connected = false;
+      for (const ea of endsA) {
+        for (const eb of endsB) {
+          if (pointsEqual(ea, eb, 2.5)) {
+            connected = true;
+            break;
+          }
+        }
+        if (connected) break;
+      }
+      if (connected) union(wirePolys[i].nodeIdx, wirePolys[j].nodeIdx);
+    }
+  }
+
+  // 3. Visual junctions (automatic T/pin junctions + manual '+' crossings)
+  const wireNodeById = new Map<string, number>();
+  for (const wp of wirePolys) wireNodeById.set(wp.wire.id, wp.nodeIdx);
+
+  const junctions = computeJunctionPoints(wires, components, manualJunctions);
+  for (const junc of junctions) {
+    const nodes: number[] = [];
+    for (const wid of junc.wireIds) {
+      const idx = wireNodeById.get(wid);
+      if (idx !== undefined) nodes.push(idx);
+    }
+    for (let k = 1; k < nodes.length; k++) {
+      union(nodes[0], nodes[k]);
+    }
+  }
+
+  // 4. Pin-to-wire connections
+  for (let i = 0; i < pinList.length; i++) {
+    const pn = pinList[i];
+    for (const wp of wirePolys) {
+      const matchByRef =
+        (wp.wire.fromPin?.componentId === pn.componentId &&
+          wp.wire.fromPin?.pinId === pn.pinId) ||
+        (wp.wire.toPin?.componentId === pn.componentId &&
+          wp.wire.toPin?.pinId === pn.pinId);
+      if (matchByRef) {
+        union(i, wp.nodeIdx);
+        continue;
+      }
+      for (let k = 0; k < wp.points.length - 1; k++) {
+        if (isPointOnSegment(pn.point, wp.points[k], wp.points[k + 1], 3)) {
+          union(i, wp.nodeIdx);
+          break;
+        }
+      }
+    }
+  }
+
+  const wireNetId = new Map<string, number>();
+  for (const wp of wirePolys) {
+    wireNetId.set(wp.wire.id, find(wp.nodeIdx));
+  }
+
+  const pinNetId = new Map<string, number>();
+  const allPins = pinList.map((p, i) => {
+    const netId = find(i);
+    pinNetId.set(p.key, netId);
+    return { ...p, netId };
+  });
+
+  return { wireNetId, pinNetId, allPins };
 }
 
 /** Strict interior/overlap check between an axis-aligned segment and an obstacle rectangle */
@@ -458,6 +625,12 @@ export function routeOrthogonalAStar(
   components: CircuitComponent[],
   options?: {
     wires?: Wire[];
+    /** Wires belonging to OTHER electrical nets — parallel overlap is strictly forbidden (hard-blocked) */
+    forbiddenWires?: Wire[];
+    /** Exact coordinates (e.g. other-net pin tips) that MUST NOT be traversed */
+    blockedPoints?: Point[];
+    /** Expand obstacle rectangles with extra safety margin for component bodies & labels */
+    strictAvoidance?: boolean;
     gridSize?: number;
     preferHorizontalFirst?: boolean;
     fromPin?: PinRef | null;
@@ -468,41 +641,56 @@ export function routeOrthogonalAStar(
 
   const gridSize = options?.gridSize ?? GRID_SIZE;
   const preferHorizontal = options?.preferHorizontalFirst ?? true;
-  const obstacles = getComponentObstacleRects(components);
+  const obstacleMargin = options?.strictAvoidance ? Math.min(gridSize * 0.5, 10) : 0;
+  const obstacles = getComponentObstacleRects(components, obstacleMargin);
   const wireSegs = options?.wires ? collectWireSegments(options.wires, components) : [];
+  const forbiddenSegs = options?.forbiddenWires
+    ? collectWireSegments(options.forbiddenWires, components)
+    : [];
+  const blockedPoints = (options?.blockedPoints ?? []).filter(
+    (bp) => !pointsEqual(bp, from, 1.5) && !pointsEqual(bp, to, 1.5)
+  );
 
-  // Fast path 0: If `from` and `to` are already axis-aligned and free of component obstacles,
+  const violatesHardConstraints = (poly: Point[]): boolean => {
+    if (obstacles.length > 0 && polylineHitsAnyObstacle(poly, obstacles)) return true;
+    if (blockedPoints.length > 0 && polylineHitsAnyBlockedPoint(poly, blockedPoints)) {
+      return true;
+    }
+    if (forbiddenSegs.length > 0 && polylineOverlapsAnyWire(poly, forbiddenSegs)) {
+      return true;
+    }
+    return false;
+  };
+
+  // Fast path 0: If `from` and `to` are already axis-aligned and violate NO hard constraints,
   // ALWAYS go straight (prevents U-shaped detours when both points sit on the same existing wire).
   const isStraight =
     Math.abs(from.x - to.x) <= EPS || Math.abs(from.y - to.y) <= EPS;
-  if (isStraight && (obstacles.length === 0 || !polylineHitsAnyObstacle([from, to], obstacles))) {
+  if (isStraight && !violatesHardConstraints([from, to])) {
     return [to];
   }
 
   const lPrimary = computeOrthogonalSegment(from, to, preferHorizontal);
-  const primaryHitsObs =
-    obstacles.length > 0 && polylineHitsAnyObstacle([from, ...lPrimary], obstacles);
+  const primaryHardBad = violatesHardConstraints([from, ...lPrimary]);
   const primaryOverlapsWire =
     wireSegs.length > 0 && polylineOverlapsAnyWire([from, ...lPrimary], wireSegs);
 
-  if (!primaryHitsObs && !primaryOverlapsWire) {
+  if (!primaryHardBad && !primaryOverlapsWire) {
     return lPrimary;
   }
 
   const lAlt = computeOrthogonalSegment(from, to, !preferHorizontal);
-  const altHitsObs =
-    obstacles.length > 0 && polylineHitsAnyObstacle([from, ...lAlt], obstacles);
+  const altHardBad = violatesHardConstraints([from, ...lAlt]);
   const altOverlapsWire =
     wireSegs.length > 0 && polylineOverlapsAnyWire([from, ...lAlt], wireSegs);
 
-  if (!altHitsObs && !altOverlapsWire) {
+  if (!altHardBad && !altOverlapsWire) {
     return lAlt;
   }
 
-  // If neither L-route hits a component obstacle (only wire overlap), prefer the clean 1-bend L-route
-  // over adding a multi-bend crank detour around an existing wire.
-  if (!primaryHitsObs) return lPrimary;
-  if (!altHitsObs) return lAlt;
+  // If neither L-route violates hard constraints (only soft same-net wire overlap), prefer the 1-bend L-route
+  if (!primaryHardBad) return lPrimary;
+  if (!altHardBad) return lAlt;
 
   // Choose an effective step size that keeps A* fast even across wide spans on 5px grid
   const dist = Math.abs(to.x - from.x) + Math.abs(to.y - from.y);
@@ -550,8 +738,19 @@ export function routeOrthogonalAStar(
     allowedCells.add(`${Math.round(toLead.x / step)},${Math.round(toLead.y / step)}`);
   }
 
+  // Hard-blocked cells for other-net pin tips (excluding start/goal)
+  const blockedCellKeys = new Set<string>();
+  for (const bp of blockedPoints) {
+    const bx = Math.round(bp.x / step);
+    const by = Math.round(bp.y / step);
+    if ((bx === sx && by === sy) || (bx === gx && by === gy)) continue;
+    blockedCellKeys.add(`${bx},${by}`);
+  }
+
   const isCellBlocked = (cx: number, cy: number): boolean => {
-    if (allowedCells.has(`${cx},${cy}`)) return false;
+    const cKey = `${cx},${cy}`;
+    if (blockedCellKeys.has(cKey)) return true;
+    if (allowedCells.has(cKey)) return false;
     const wx = cx * step;
     const wy = cy * step;
     for (const obs of activeObstacles) {
@@ -663,22 +862,29 @@ export function routeOrthogonalAStar(
       if (nx < minGX || nx > maxGX || ny < minGY || ny > maxGY) continue;
       if (isCellBlocked(nx, ny)) continue;
 
+      const stepStartPt = { x: curr.x * step, y: curr.y * step };
+      const stepEndPt = { x: nx * step, y: ny * step };
+
+      // Hard prohibition: NEVER slide collinearly on top of another electrical net's wire segment
+      // (90° perpendicular crossings '+' have 0 collinear overlap and remain fully allowed)
+      if (
+        forbiddenSegs.length > 0 &&
+        segmentOverlapsAnyWire(stepStartPt, stepEndPt, forbiddenSegs)
+      ) {
+        continue;
+      }
+
       const turnCost = curr.dir !== 0 && curr.dir !== d.dir ? TURN_PENALTY : 0;
       const initialBias =
         curr.dir === 0 && ((preferHorizontal && d.dir === 2) || (!preferHorizontal && d.dir === 1))
           ? 0.25
           : 0;
-      // Heavy penalty for sliding collinearly on top of an existing wire segment
-      // (exempting the final step into the goal only if goal itself lies on a wire)
+      // Gentle tie-breaker penalty for sliding on same-net wires
       const isFinalStep = nx === gx && ny === gy;
       const overlapCost =
         wireSegs.length > 0 &&
         !isFinalStep &&
-        segmentOverlapsAnyWire(
-          { x: curr.x * step, y: curr.y * step },
-          { x: nx * step, y: ny * step },
-          wireSegs
-        )
+        segmentOverlapsAnyWire(stepStartPt, stepEndPt, wireSegs)
           ? WIRE_OVERLAP_PENALTY
           : 0;
       const tentativeG = curr.g + 1 + turnCost + initialBias + overlapCost;
@@ -701,6 +907,11 @@ export function routeOrthogonalAStar(
   }
 
   if (!goalKey) {
+    // In strict short-circuit prevention mode, signal failure by returning empty array
+    // so callers can safely keep the original wire rather than creating a short circuit
+    if (options?.strictAvoidance && (forbiddenSegs.length > 0 || blockedPoints.length > 0)) {
+      return [];
+    }
     return lPrimary;
   }
 

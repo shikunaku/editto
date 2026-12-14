@@ -994,7 +994,17 @@ export const TruthTableEditor: React.FC<TruthTableEditorProps> = ({
               ))}
             </div>
             <p className="text-[10px] text-slate-400">
-              行数: {tableData.rows.length} 行（2^{tableData.inputs.length} 通り）
+              {(() => {
+                const expectedBinaryRows = 1 << tableData.inputs.length;
+                const isStandardCombinational =
+                  tableData.rows.length === expectedBinaryRows &&
+                  tableData.rows.every((r) =>
+                    r.inputValues.every((v) => v === '0' || v === '1')
+                  );
+                return isStandardCombinational
+                  ? `行数: ${tableData.rows.length} 行（2^${tableData.inputs.length} 通り）`
+                  : `行数: ${tableData.rows.length} 行（カスタム / 状態遷移）`;
+              })()}
             </p>
           </div>
 

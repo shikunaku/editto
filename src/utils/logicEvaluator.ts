@@ -120,35 +120,56 @@ class DisjointSet {
 
 type LogicBit = 0 | 1 | null;
 
+/**
+ * 3-valued (Kleene) gate evaluation with Controlling Values (0 / 1 / null='X').
+ * Enables accurate convergence on feedback loops such as cross-coupled NOR/NAND SR latches:
+ * e.g. NOR(1, X) = 0, NAND(0, X) = 1, AND(0, X) = 0, OR(1, X) = 1.
+ */
 function evaluateGateOutput(
   type: CircuitComponent['type'],
   inputs: LogicBit[]
 ): LogicBit {
-  if (inputs.length === 0 || inputs.some((v) => v === null)) return null;
-  const vals = inputs as Array<0 | 1>;
+  if (inputs.length === 0) return null;
+  const hasZero = inputs.some((v) => v === 0);
+  const hasOne = inputs.some((v) => v === 1);
+  const hasUnknown = inputs.some((v) => v === null);
 
   switch (type) {
     case 'logic_and_mil':
     case 'logic_and_jis':
-      return vals.every((v) => v === 1) ? 1 : 0;
+      if (hasZero) return 0;
+      return hasUnknown ? null : 1;
+
+    case 'logic_nand_mil':
+    case 'logic_nand_jis':
+      if (hasZero) return 1;
+      return hasUnknown ? null : 0;
+
     case 'logic_or_mil':
     case 'logic_or_jis':
-      return vals.some((v) => v === 1) ? 1 : 0;
+      if (hasOne) return 1;
+      return hasUnknown ? null : 0;
+
+    case 'logic_nor_mil':
+    case 'logic_nor_jis':
+    case 'logic_neg_and':
+      if (hasOne) return 0;
+      return hasUnknown ? null : 1;
+
     case 'logic_not_mil':
     case 'logic_not_jis':
     case 'logic_schmitt_not':
-      return vals[0] === 1 ? 0 : 1;
-    case 'logic_nand_mil':
-    case 'logic_nand_jis':
-      return vals.every((v) => v === 1) ? 0 : 1;
-    case 'logic_nor_mil':
-    case 'logic_nor_jis':
-      return vals.some((v) => v === 1) ? 0 : 1;
+      if (inputs[0] === 0) return 1;
+      if (inputs[0] === 1) return 0;
+      return null;
+
     case 'logic_xor_mil':
-    case 'logic_xor_jis':
-      return vals.filter((v) => v === 1).length % 2 === 1 ? 1 : 0;
-    case 'logic_neg_and':
-      return vals.every((v) => v === 0) ? 1 : 0;
+    case 'logic_xor_jis': {
+      if (hasUnknown) return null;
+      const ones = inputs.filter((v) => v === 1).length;
+      return ones % 2 === 1 ? 1 : 0;
+    }
+
     default:
       return null;
   }
@@ -649,8 +670,9 @@ export function evaluateLogicCircuitToTruthTable(
   // --- 2-Phase Simulation over all 2^(extInputs + FFs) combinations ---
   const totalRows = 1 << totalInputVars;
   const rows: TruthTableRow[] = [];
-  const maxGateIterations = gates.length + 3;
+  const maxGateIterations = 50;
 
+  // 3-valued iterative controlling-value propagation (up to 50 iterations)
   const propagateGates = (netVal: Map<number, LogicBit>): boolean => {
     for (let iter = 0; iter < maxGateIterations; iter++) {
       let changed = false;
@@ -660,7 +682,8 @@ export function evaluateLogicCircuitToTruthTable(
         const inNets = gateInputNets.get(gate.id) ?? [];
         const inVals = inNets.map((nid) => netVal.get(nid) ?? null);
         const nextOut = evaluateGateOutput(gate.type, inVals);
-        if (nextOut !== null && netVal.get(outNet) !== nextOut) {
+        const prevOut = netVal.get(outNet) ?? null;
+        if (prevOut !== nextOut) {
           netVal.set(outNet, nextOut);
           changed = true;
         }
