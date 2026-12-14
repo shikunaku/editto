@@ -397,16 +397,13 @@ export function computeElectricalNetIds(
     if (ra !== rb) parent[ra] = rb;
   };
 
-  // 1. Touching pins
-  for (let i = 0; i < pinList.length; i++) {
-    for (let j = i + 1; j < pinList.length; j++) {
-      if (pointsEqual(pinList[i].point, pinList[j].point, 2.5)) {
-        union(i, j);
-      }
-    }
-  }
+  // NOTE: Strict explicit connection model (#3):
+  // - Two component pins merely overlapping in coordinates are NOT electrically shorted.
+  // - A wire passing over an unattached component's pin tip is NOT electrically shorted.
+  // Connections occur ONLY via: (1) explicit wire fromPin/toPin, (2) wire endpoint joins,
+  // (3) explicit T-junction / branch-corner dots (●), and (4) manualJunctions (●).
 
-  // 2. Wire endpoint-to-endpoint joins
+  // 1. Wire endpoint-to-endpoint joins
   for (let i = 0; i < wirePolys.length; i++) {
     const pa = wirePolys[i].points;
     if (pa.length < 2) continue;
@@ -429,7 +426,7 @@ export function computeElectricalNetIds(
     }
   }
 
-  // 3. Visual junctions (automatic T/pin junctions + manual '+' crossings)
+  // 2. Visual junctions (automatic T/branch junctions + manual '+' crossings)
   const wireNodeById = new Map<string, number>();
   for (const wp of wirePolys) wireNodeById.set(wp.wire.id, wp.nodeIdx);
 
@@ -445,8 +442,7 @@ export function computeElectricalNetIds(
     }
   }
 
-  // 3b. Explicitly guarantee electrical continuity for every manual junction dot (●)
-  //     using rounded integer grid coordinates across all passing wires and pins (#5)
+  // 2b. Explicitly guarantee electrical continuity for every manual junction dot (●)
   for (const mp of manualJunctions) {
     const pt = { x: Math.round(mp.x), y: Math.round(mp.y) };
     const touchingNodes: number[] = [];
@@ -458,20 +454,12 @@ export function computeElectricalNetIds(
         }
       }
     }
-    for (let i = 0; i < pinList.length; i++) {
-      if (
-        Math.round(pinList[i].point.x) === pt.x &&
-        Math.round(pinList[i].point.y) === pt.y
-      ) {
-        touchingNodes.push(i);
-      }
-    }
     for (let k = 1; k < touchingNodes.length; k++) {
       union(touchingNodes[0], touchingNodes[k]);
     }
   }
 
-  // 4. Pin-to-wire connections
+  // 3. Explicit pin-to-wire connections ONLY (via wire.fromPin / wire.toPin)
   for (let i = 0; i < pinList.length; i++) {
     const pn = pinList[i];
     for (const wp of wirePolys) {
@@ -482,13 +470,6 @@ export function computeElectricalNetIds(
           wp.wire.toPin?.pinId === pn.pinId);
       if (matchByRef) {
         union(i, wp.nodeIdx);
-        continue;
-      }
-      for (let k = 0; k < wp.points.length - 1; k++) {
-        if (isPointOnSegment(pn.point, wp.points[k], wp.points[k + 1], 3)) {
-          union(i, wp.nodeIdx);
-          break;
-        }
       }
     }
   }
@@ -1618,19 +1599,32 @@ function directionBucket(dx: number, dy: number): number {
 }
 
 /**
- * Build a map of coordinate key ("x,y") -> set of inward direction buckets for every component pin tip.
- * Each pin tip contributes 1 ray pointing from the pin tip inward toward its component body
- * (rotated by the component's rotation).
+ * Build a map of coordinate key ("x,y") -> set of inward direction buckets for component pins
+ * that are EXPLICITLY connected via `wire.fromPin` / `wire.toPin`.
+ * Unattached pins merely overlapping a passing wire do NOT contribute a ray (#3: no accidental short dots).
  */
 function collectComponentPinRays(
-  components: CircuitComponent[]
+  components: CircuitComponent[],
+  wires?: Wire[]
 ): Map<string, { point: Point; directions: Set<number> }> {
   const map = new Map<string, { point: Point; directions: Set<number> }>();
+
+  let attachedPinKeys: Set<string> | null = null;
+  if (wires) {
+    attachedPinKeys = new Set<string>();
+    for (const w of wires) {
+      if (w.fromPin) attachedPinKeys.add(`${w.fromPin.componentId}:${w.fromPin.pinId}`);
+      if (w.toPin) attachedPinKeys.add(`${w.toPin.componentId}:${w.toPin.pinId}`);
+    }
+  }
 
   for (const comp of components) {
     const pins = getComponentPins(comp);
     for (const pin of pins) {
       if (!pin.side) continue;
+      if (attachedPinKeys && !attachedPinKeys.has(`${comp.id}:${pin.id}`)) {
+        continue;
+      }
       const absPt = getAbsolutePinPosition(comp, pin);
       const isCustomICInner = comp.type === 'custom_ic' && pin.id.endsWith('_in');
 
@@ -1738,7 +1732,7 @@ export function isDraftPointThreeWayJunction(
     })),
     { wireId: '__draft__', points: draftPolyline },
   ];
-  const pinRays = collectComponentPinRays(components);
+  const pinRays = collectComponentPinRays(components, wires);
   const { directionCount, wireIds, hasPin } = analyzePointOutgoingDirections(
     point,
     polylines,
@@ -1828,7 +1822,7 @@ export function computeJunctionPoints(
     wireId: w.id,
     points: getWirePolyline(w, components),
   }));
-  const pinRays = collectComponentPinRays(components);
+  const pinRays = collectComponentPinRays(components, wires);
 
   // Candidate coordinates: ALL wire vertices (endpoints + interior bend corners where
   // overlapping segments diverge into a T-branch #3) + all component pin tips.

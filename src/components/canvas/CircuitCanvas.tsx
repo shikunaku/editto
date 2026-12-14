@@ -28,7 +28,6 @@ import {
   findSnappedPointOnWire,
   getWirePolyline,
   isPointOnSegment,
-  wireIntersectsBounds,
 } from '../../utils/router';
 import { SymbolRenderer } from '../symbols/SymbolRenderer';
 import { GridLayer } from './GridLayer';
@@ -107,6 +106,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
     addComponent,
     placeGroupTemplate,
     moveElementsByDelta,
+    finalizeComponentMove,
     updateComponent,
     updateGridSettings,
     updateActivePageViewport,
@@ -694,19 +694,55 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       if (placingType || placingGroupTemplate) setPlacingComponent(null);
     }
 
+    // Auto-reroute stretched wires with strict obstacle avoidance when component drag finishes
+    if (dragState.kind === 'move_group' && dragState.hasMoved) {
+      finalizeComponentMove(dragState.movingIds);
+    }
+
     if (dragState.kind === 'marquee') {
       if (dragState.hasMoved) {
         const rect = boundsFromPoints(dragState.startWorld, dragState.currentWorld);
         const matchedIds: string[] = [];
+        const matchedCompIds = new Set<string>();
 
         for (const comp of project.components) {
           if (boundsIntersect(getComponentWorldBounds(comp), rect)) {
             matchedIds.push(comp.id);
+            matchedCompIds.add(comp.id);
           }
         }
+
+        const effectiveCompIds = dragState.additive
+          ? new Set([...selectedIds, ...matchedCompIds])
+          : matchedCompIds;
+
+        // Only include a wire in marquee selection if:
+        //  1) Both ends are pinned to selected components (internal wire of the selected group), OR
+        //  2) It is an unpinned free wire whose entire polyline lies completely inside the marquee rectangle.
+        // Single-ended wires (one end on a selected component, other on an unselected component)
+        // and unrelated passing wires are excluded so they are never ripped off stationary pins.
         for (const wire of project.wires) {
-          if (wireIntersectsBounds(wire, project.components, rect)) {
-            matchedIds.push(wire.id);
+          if (wire.fromPin && wire.toPin) {
+            if (
+              effectiveCompIds.has(wire.fromPin.componentId) &&
+              effectiveCompIds.has(wire.toPin.componentId)
+            ) {
+              matchedIds.push(wire.id);
+            }
+          } else if (!wire.fromPin && !wire.toPin) {
+            const pts = getWirePolyline(wire, project.components);
+            const allInside =
+              pts.length >= 2 &&
+              pts.every(
+                (p) =>
+                  p.x >= rect.minX &&
+                  p.x <= rect.maxX &&
+                  p.y >= rect.minY &&
+                  p.y <= rect.maxY
+              );
+            if (allInside) {
+              matchedIds.push(wire.id);
+            }
           }
         }
 
@@ -733,6 +769,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
     cancelWire,
     clearSelection,
     dragState,
+    finalizeComponentMove,
     gridSize,
     placingGroupTemplate,
     placingType,

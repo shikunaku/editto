@@ -325,17 +325,15 @@ export function evaluateLogicCircuitToTruthTable(
 
   const dsu = new DisjointSet(pinNodes.length + wirePolys.length);
 
-  // 1. Union touching pins
-  for (let i = 0; i < pinNodes.length; i++) {
-    for (let j = i + 1; j < pinNodes.length; j++) {
-      if (pointsEqual(pinNodes[i].point, pinNodes[j].point, 2.5)) {
-        dsu.union(pinNodes[i].nodeIdx, pinNodes[j].nodeIdx);
-      }
-    }
-  }
+  // Strict explicit connection model (#3):
+  // Accidental coordinate overlap between unattached component pins or between an unattached pin
+  // and a wire's middle segment is treated as INSULATED (no stealth short-circuits).
+  // Electrical net union happens ONLY via:
+  // 1. Wire endpoint-to-endpoint joins (collinear continuation / L-corner join)
+  // 2. Visual junction dots (●): automatic 3+ way T/branch junctions & manual '+' crossing dots
+  // 3. Explicit wire fromPin / toPin attachments
 
-  // 2. Union wire endpoints meeting end-to-end (collinear continuation / L-corner join)
-  //    Note: Pure '+' crossings without a junction dot (●) remain electrically insulated!
+  // 1. Union wire endpoints meeting end-to-end
   for (let i = 0; i < wirePolys.length; i++) {
     const polyA = wirePolys[i].points;
     if (polyA.length < 2) continue;
@@ -362,7 +360,7 @@ export function evaluateLogicCircuitToTruthTable(
     }
   }
 
-  // 3. Union wires connected by any visual junction dot (●) — both automatic 3+ way T-junctions
+  // 2. Union wires connected by any visual junction dot (●) — both automatic 3+ way T-junctions
   //    and user-toggled manual '+' crossing junctions — guaranteeing 100% visual/electrical parity
   const wireNodeById = new Map<string, number>();
   for (const wp of wirePolys) {
@@ -384,7 +382,7 @@ export function evaluateLogicCircuitToTruthTable(
     }
   }
 
-  // 3b. Explicitly union all wires AND pins passing through every manual junction dot (●)
+  // 2b. Explicitly union all wires passing through every manual junction dot (●)
   //     using rounded integer grid coordinates to guarantee zero floating-point mismatch (#5)
   for (const mp of manualJunctions) {
     const pt = { x: Math.round(mp.x), y: Math.round(mp.y) };
@@ -397,20 +395,12 @@ export function evaluateLogicCircuitToTruthTable(
         }
       }
     }
-    for (const pn of pinNodes) {
-      if (
-        Math.round(pn.point.x) === pt.x &&
-        Math.round(pn.point.y) === pt.y
-      ) {
-        touchingNodes.push(pn.nodeIdx);
-      }
-    }
     for (let k = 1; k < touchingNodes.length; k++) {
       dsu.union(touchingNodes[0], touchingNodes[k]);
     }
   }
 
-  // 4. Union component pins with wires (endpoint match OR wire passing through the pin tip)
+  // 3. Union component pins with wires ONLY via explicit fromPin / toPin attachment
   for (const pn of pinNodes) {
     for (const wp of wirePolys) {
       const matchByRef =
@@ -421,14 +411,6 @@ export function evaluateLogicCircuitToTruthTable(
 
       if (matchByRef) {
         dsu.union(pn.nodeIdx, wp.nodeIdx);
-        continue;
-      }
-
-      for (let k = 0; k < wp.points.length - 1; k++) {
-        if (isPointOnSegment(pn.point, wp.points[k], wp.points[k + 1], 3)) {
-          dsu.union(pn.nodeIdx, wp.nodeIdx);
-          break;
-        }
       }
     }
   }
