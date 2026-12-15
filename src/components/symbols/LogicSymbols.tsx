@@ -489,7 +489,7 @@ export const FlipFlopSymbol: React.FC<FlipFlopSymbolProps> = ({
   fontFamily,
   fontSizePx,
 }) => {
-  const innerFontSize = Math.max(9.5, fontSizePx * 0.78);
+  const innerFontSize = Math.max(9.5, Math.min(17.5, fontSizePx * 0.78));
   const hasLabel = showLabel && label.trim().length > 0;
   const hasValue = showValue && value.trim().length > 0;
   const pinText = (base: string) => formatPinLabel(base, pinSuffix);

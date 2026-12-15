@@ -57,7 +57,7 @@ export const CustomICBlock: React.FC<CustomICBlockProps> = ({
     template.notchPosition ?? (orientation === 'horizontal' ? 'right' : 'top');
   const pinBoxes = getCustomICPinBoxes(template);
   const pinNumSize = Math.max(8.5, Math.min(11.5, fontSizePx * 0.72));
-  const pinNameSize = Math.max(8, fontSizePx * 0.65);
+  const pinNameSize = Math.max(8, Math.min(13.5, fontSizePx * 0.65));
   const notchR = 14;
 
   const renderNotch = () => {

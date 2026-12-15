@@ -40,12 +40,16 @@ import {
   saveAutoBackup,
 } from '../utils/projectStorage';
 import { createDefaultTruthTableData } from '../utils/logicEvaluator';
+import { compactComponentLayout } from '../utils/layoutCompactor';
 import {
+  collectOtherNetFloatingEndpoints,
   computeDraftSegmentPoints,
   computeElectricalNetIds,
   findNearestGridPointOnPolyline,
+  getPinLeadOutPoint,
   getWireEndpoints,
   getWirePolyline,
+  hasWireRoutingAnomaly,
   isDegeneratePolyline,
   isPointOnSegment,
   isPolylineStrictlyOrthogonal,
@@ -335,9 +339,12 @@ function rerouteConnectedWiresAfterRotation(
     const sameNetWires = committed.filter(
       (cw) => myNetId !== undefined && wireNetId.get(cw.id) === myNetId
     );
-    const blockedPinPts = nextPins
-      .filter((p) => !pointsEqual(p.point, start, 1.5) && !pointsEqual(p.point, end, 1.5))
-      .map((p) => p.point);
+    const blockedPinPts = [
+      ...nextPins
+        .filter((p) => !pointsEqual(p.point, start, 1.5) && !pointsEqual(p.point, end, 1.5))
+        .map((p) => p.point),
+      ...collectOtherNetFloatingEndpoints(committed, nextComponents, wireNetId, myNetId),
+    ];
 
     const routed = routeOrthogonalAStar(start, end, nextComponents, {
       wires: sameNetWires,
@@ -399,9 +406,12 @@ function rerouteConnectedWiresAfterRotation(
     const sameNetWires = committed.filter(
       (cw) => myNetId !== undefined && wireNetId.get(cw.id) === myNetId
     );
-    const blockedPinPts = nextPins
-      .filter((p) => !pointsEqual(p.point, start, 1.5) && !pointsEqual(p.point, end, 1.5))
-      .map((p) => p.point);
+    const blockedPinPts = [
+      ...nextPins
+        .filter((p) => !pointsEqual(p.point, start, 1.5) && !pointsEqual(p.point, end, 1.5))
+        .map((p) => p.point),
+      ...collectOtherNetFloatingEndpoints(committed, nextComponents, wireNetId, myNetId),
+    ];
 
     const routed = routeOrthogonalAStar(start, end, nextComponents, {
       wires: sameNetWires,
@@ -430,6 +440,299 @@ function rerouteConnectedWiresAfterRotation(
   }
 
   return resultWires;
+}
+
+/**
+ * Helper to snap an unpinned T-branch endpoint onto a parent wire's polyline,
+ * preferring an interior/stub point rather than landing right on a pinned endpoint of the parent.
+ */
+function snapBranchEndpointToParentWire(
+  parentWire: Wire,
+  parentPoly: Point[],
+  oldBranchPt: Point,
+  components: CircuitComponent[],
+  gridSize: number
+): Point | null {
+  const snapped = findNearestGridPointOnPolyline(parentPoly, oldBranchPt, gridSize);
+  if (!snapped) return null;
+
+  // If snapped right onto the parent's pinned start/end, prefer the 1-grid outward stub if it lies on parentPoly
+  if (parentWire.fromPin && pointsEqual(snapped, parentPoly[0], 1.5)) {
+    const stub = getPinLeadOutPoint(components, parentWire.fromPin, gridSize);
+    if (stub && isPointOnPolyline(stub, parentPoly, 2)) {
+      return stub;
+    }
+  }
+  if (parentWire.toPin && pointsEqual(snapped, parentPoly[parentPoly.length - 1], 1.5)) {
+    const stub = getPinLeadOutPoint(components, parentWire.toPin, gridSize);
+    if (stub && isPointOnPolyline(stub, parentPoly, 2)) {
+      return stub;
+    }
+  }
+  return snapped;
+}
+
+/**
+ * After a component drag drop, inspect ONLY wires connected to moved components (and their
+ * dependent T-branch child wires) for genuine routing anomalies:
+ *   1. Passing over / vertex hitting another pin tip or another net's floating endpoint
+ *   2. Collinear overlap with another net's wire segment
+ *   3. Penetrating a component body obstacle
+ *   4. Detached T-branch endpoint floating off its parent wire
+ * Re-routes ONLY wires where an anomaly is actually detected; healthy wires remain untouched.
+ */
+function repairAnomalousWiresAfterMove(
+  movedCompIds: Set<string>,
+  components: CircuitComponent[],
+  wires: Wire[],
+  manualJunctions: Point[],
+  gridSize: number
+): Wire[] {
+  if (movedCompIds.size === 0) return wires;
+
+  const { wireNetId, allPins } = computeElectricalNetIds(
+    wires,
+    components,
+    manualJunctions
+  );
+
+  const oldPolyByWireId = new Map<string, Point[]>();
+  for (const w of wires) {
+    oldPolyByWireId.set(w.id, getWirePolyline(w, components));
+  }
+
+  const candidateIndices: number[] = [];
+  const candidateWireIdSet = new Set<string>();
+  for (let i = 0; i < wires.length; i++) {
+    const w = wires[i];
+    if (w.isDiagonal) continue;
+    const fromMoved = Boolean(w.fromPin && movedCompIds.has(w.fromPin.componentId));
+    const toMoved = Boolean(w.toPin && movedCompIds.has(w.toPin.componentId));
+    if (fromMoved !== toMoved) {
+      candidateIndices.push(i);
+      candidateWireIdSet.add(w.id);
+    }
+  }
+
+  if (candidateIndices.length === 0) return wires;
+
+  interface DependentBranch {
+    childIdx: number;
+    end: 'from' | 'to';
+    parentWireId: string;
+    oldBranchPt: Point;
+  }
+  const dependentBranches: DependentBranch[] = [];
+  const dependentChildIndices = new Set<number>();
+  for (let i = 0; i < wires.length; i++) {
+    const child = wires[i];
+    const childOldPoly = oldPolyByWireId.get(child.id);
+    if (!childOldPoly || childOldPoly.length < 2) continue;
+
+    if (!child.fromPin) {
+      const pt = childOldPoly[0];
+      for (const parentId of candidateWireIdSet) {
+        if (parentId === child.id) continue;
+        const parentPoly = oldPolyByWireId.get(parentId);
+        if (parentPoly && isPointOnPolyline(pt, parentPoly, 2.5)) {
+          dependentBranches.push({
+            childIdx: i,
+            end: 'from',
+            parentWireId: parentId,
+            oldBranchPt: pt,
+          });
+          dependentChildIndices.add(i);
+          break;
+        }
+      }
+    }
+    if (!child.toPin) {
+      const pt = childOldPoly[childOldPoly.length - 1];
+      for (const parentId of candidateWireIdSet) {
+        if (parentId === child.id) continue;
+        const parentPoly = oldPolyByWireId.get(parentId);
+        if (parentPoly && isPointOnPolyline(pt, parentPoly, 2.5)) {
+          dependentBranches.push({
+            childIdx: i,
+            end: 'to',
+            parentWireId: parentId,
+            oldBranchPt: pt,
+          });
+          dependentChildIndices.add(i);
+          break;
+        }
+      }
+    }
+  }
+
+  const buildBlockedPointsForWire = (
+    w: Wire,
+    otherWires: Wire[],
+    myNetId: number | undefined
+  ): Point[] => {
+    const pinPts = allPins
+      .filter((p) => {
+        if (w.fromPin && p.componentId === w.fromPin.componentId && p.pinId === w.fromPin.pinId) {
+          return false;
+        }
+        if (w.toPin && p.componentId === w.toPin.componentId && p.pinId === w.toPin.pinId) {
+          return false;
+        }
+        return true;
+      })
+      .map((p) => p.point);
+    const floatingPts = collectOtherNetFloatingEndpoints(
+      otherWires,
+      components,
+      wireNetId,
+      myNetId
+    );
+    return [...pinPts, ...floatingPts];
+  };
+
+  const resultWires = [...wires];
+  const reroutedParentIds = new Set<string>();
+  let anyChanged = false;
+
+  // Phase 1: Check each candidate main (non-branch) wire; re-route ONLY if a genuine anomaly exists
+  for (const idx of candidateIndices) {
+    if (dependentChildIndices.has(idx)) continue;
+    const w = resultWires[idx];
+    const myNetId = wireNetId.get(w.id);
+    const poly = getWirePolyline(w, components);
+    const otherWires = resultWires.filter((cw) => cw.id !== w.id);
+    const otherNetWires = otherWires.filter(
+      (cw) => myNetId === undefined || wireNetId.get(cw.id) !== myNetId
+    );
+    const sameNetWires = otherWires.filter(
+      (cw) => myNetId !== undefined && wireNetId.get(cw.id) === myNetId
+    );
+    const blockedPoints = buildBlockedPointsForWire(w, otherWires, myNetId);
+
+    const hasAnomaly = hasWireRoutingAnomaly(poly, components, {
+      fromPin: w.fromPin,
+      toPin: w.toPin,
+      forbiddenWires: otherNetWires,
+      blockedPoints,
+    });
+    if (!hasAnomaly) continue;
+
+    const { start, end } = getWireEndpoints(w, components);
+    const routed = routeOrthogonalAStar(start, end, components, {
+      wires: sameNetWires,
+      forbiddenWires: otherNetWires,
+      blockedPoints,
+      strictAvoidance: true,
+      gridSize,
+      fromPin: w.fromPin,
+      toPin: w.toPin,
+    });
+    if (routed.length > 0) {
+      const clean = simplifyOrthogonalPolyline([start, ...routed]);
+      if (!isDegeneratePolyline(clean)) {
+        resultWires[idx] = {
+          ...w,
+          fromPoint: clean[0],
+          toPoint: clean[clean.length - 1],
+          waypoints: clean.slice(1, -1),
+          directSegments: true,
+        };
+        reroutedParentIds.add(w.id);
+        anyChanged = true;
+      }
+    }
+  }
+
+  // Phase 2: Re-snap any T-branch child wire whose parent was re-routed (or whose branch detached),
+  // and re-route the child wire if it now has an anomaly
+  const touchedChildIndices = new Set<number>();
+  for (const dep of dependentBranches) {
+    const parentWire = resultWires.find((w) => w.id === dep.parentWireId);
+    if (!parentWire) continue;
+    const newParentPoly = getWirePolyline(parentWire, components);
+    const currentChild = resultWires[dep.childIdx];
+    const currentBranchPt =
+      dep.end === 'from' ? currentChild.fromPoint : currentChild.toPoint;
+
+    if (
+      reroutedParentIds.has(dep.parentWireId) ||
+      !isPointOnPolyline(currentBranchPt, newParentPoly, 2)
+    ) {
+      const snappedPt = snapBranchEndpointToParentWire(
+        parentWire,
+        newParentPoly,
+        dep.oldBranchPt,
+        components,
+        gridSize
+      );
+      if (snappedPt && !pointsEqual(snappedPt, currentBranchPt, 0.5)) {
+        resultWires[dep.childIdx] =
+          dep.end === 'from'
+            ? { ...currentChild, fromPoint: snappedPt }
+            : { ...currentChild, toPoint: snappedPt };
+        touchedChildIndices.add(dep.childIdx);
+        anyChanged = true;
+      }
+    }
+  }
+
+  // Also check every dependent child wire (whether its parent re-routed or not) for anomalies
+  const allChildIndices = new Set<number>([
+    ...touchedChildIndices,
+    ...dependentBranches.map((d) => d.childIdx),
+  ]);
+  for (const childIdx of allChildIndices) {
+    const child = resultWires[childIdx];
+    if (child.isDiagonal) continue;
+    const myNetId = wireNetId.get(child.id);
+    const poly = getWirePolyline(child, components);
+    const otherWires = resultWires.filter((cw) => cw.id !== child.id);
+    const otherNetWires = otherWires.filter(
+      (cw) => myNetId === undefined || wireNetId.get(cw.id) !== myNetId
+    );
+    const sameNetWires = otherWires.filter(
+      (cw) => myNetId !== undefined && wireNetId.get(cw.id) === myNetId
+    );
+    const blockedPoints = buildBlockedPointsForWire(child, otherWires, myNetId);
+
+    if (
+      !touchedChildIndices.has(childIdx) &&
+      !hasWireRoutingAnomaly(poly, components, {
+        fromPin: child.fromPin,
+        toPin: child.toPin,
+        forbiddenWires: otherNetWires,
+        blockedPoints,
+      })
+    ) {
+      continue;
+    }
+
+    const { start, end } = getWireEndpoints(child, components);
+    const routed = routeOrthogonalAStar(start, end, components, {
+      wires: sameNetWires,
+      forbiddenWires: otherNetWires,
+      blockedPoints,
+      strictAvoidance: true,
+      gridSize,
+      fromPin: child.fromPin,
+      toPin: child.toPin,
+    });
+    if (routed.length > 0) {
+      const clean = simplifyOrthogonalPolyline([start, ...routed]);
+      if (!isDegeneratePolyline(clean)) {
+        resultWires[childIdx] = {
+          ...child,
+          fromPoint: clean[0],
+          toPoint: clean[clean.length - 1],
+          waypoints: clean.slice(1, -1),
+          directSegments: true,
+        };
+        anyChanged = true;
+      }
+    }
+  }
+
+  return anyChanged ? resultWires : wires;
 }
 
 /** Sync wire endpoints attached to pins after a component moves, rotates, or resizes */
@@ -515,6 +818,7 @@ interface CircuitStoreState {
   isDefaultSettingsModalOpen: boolean;
   isSaveMyICModalOpen: boolean;
   isAboutModalOpen: boolean;
+  isAiImportModalOpen: boolean;
   /** Incremented on project load to force canvas viewport re-sync even when activePageId matches */
   viewportSyncNonce: number;
   toast: ToastMessage | null;
@@ -552,6 +856,12 @@ interface CircuitStoreState {
   setDefaultSettingsModalOpen: (open: boolean) => void;
   setSaveMyICModalOpen: (open: boolean) => void;
   setAboutModalOpen: (open: boolean) => void;
+  setAiImportModalOpen: (open: boolean) => void;
+  importAiGeneratedCircuit: (
+    components: CircuitComponent[],
+    wires: Wire[],
+    options: { mode: 'append' | 'new-page'; title?: string }
+  ) => void;
 
   // Cross-page Copy & Paste
   copySelectionToInternalClipboard: () => number;
@@ -569,6 +879,7 @@ interface CircuitStoreState {
   ) => string;
   placeGroupTemplate: (template: MyICGroupTemplate, position: Point) => void;
   moveElementsByDelta: (ids: string[], dx: number, dy: number) => void;
+  finalizeComponentMove: (movedIds: string[]) => void;
   rotateComponent: (id: string) => void;
   rotateSelection: () => void;
   updateComponent: (id: string, patch: Partial<CircuitComponent>, recordHistory?: boolean) => void;
@@ -688,6 +999,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
   isDefaultSettingsModalOpen: false,
   isSaveMyICModalOpen: false,
   isAboutModalOpen: false,
+  isAiImportModalOpen: false,
   viewportSyncNonce: 0,
   toast: null,
 
@@ -1065,6 +1377,157 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
   setDefaultSettingsModalOpen: (open) => set({ isDefaultSettingsModalOpen: open }),
   setSaveMyICModalOpen: (open) => set({ isSaveMyICModalOpen: open }),
   setAboutModalOpen: (open) => set({ isAboutModalOpen: open }),
+  setAiImportModalOpen: (open) => set({ isAiImportModalOpen: open }),
+
+  importAiGeneratedCircuit: (newComponents, newWires, options) =>
+    set((state) => {
+      if (newComponents.length === 0) return state;
+
+      // Compute bounding box of imported circuit to fit & center it in the canvas viewport
+      const computeFitViewport = (
+        comps: CircuitComponent[],
+        wires: Wire[]
+      ): { zoom: number; pan: Point } => {
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const c of comps) {
+          const b = getComponentWorldBounds(c);
+          if (b.minX < minX) minX = b.minX;
+          if (b.minY < minY) minY = b.minY;
+          if (b.maxX > maxX) maxX = b.maxX;
+          if (b.maxY > maxY) maxY = b.maxY;
+        }
+        for (const w of wires) {
+          for (const pt of getWirePolyline(w, comps)) {
+            if (pt.x < minX) minX = pt.x;
+            if (pt.y < minY) minY = pt.y;
+            if (pt.x > maxX) maxX = pt.x;
+            if (pt.y > maxY) maxY = pt.y;
+          }
+        }
+        if (!Number.isFinite(minX)) return { zoom: 1, pan: { x: 0, y: 0 } };
+
+        const pad = 80;
+        const contentW = Math.max(200, maxX - minX + pad * 2);
+        const contentH = Math.max(200, maxY - minY + pad * 2);
+        const targetViewW = 960;
+        const targetViewH = 640;
+        const zoom = Math.max(
+          0.55,
+          Math.min(1.1, Math.min(targetViewW / contentW, targetViewH / contentH))
+        );
+        const centerX = (minX + maxX) / 2;
+        const centerY = (minY + maxY) / 2;
+        const pan = {
+          x: Math.round(centerX - targetViewW / (2 * zoom)),
+          y: Math.round(centerY - targetViewH / (2 * zoom)),
+        };
+        return { zoom: Number(zoom.toFixed(2)), pan };
+      };
+
+      const importedIds = [
+        ...newComponents.map((c) => c.id),
+        ...newWires.map((w) => w.id),
+      ];
+
+      if (options.mode === 'new-page') {
+        const synced = withActivePageData(
+          state.project,
+          state.project.components,
+          state.project.wires
+        );
+        const newPage = createDefaultPage(
+          generateId('page'),
+          options.title?.trim() || `AI生成回路 ${synced.pages.length + 1}`,
+          'circuit'
+        );
+        const fit = computeFitViewport(newComponents, newWires);
+        newPage.components = newComponents;
+        newPage.wires = newWires;
+        newPage.zoom = fit.zoom;
+        newPage.pan = fit.pan;
+
+        return {
+          historyByPage: {
+            ...state.historyByPage,
+            [newPage.id]: { past: [], future: [] },
+          },
+          past: [],
+          future: [],
+          project: {
+            ...synced,
+            mode: 'circuit',
+            pages: [...synced.pages, newPage],
+            activePageId: newPage.id,
+            components: newComponents,
+            wires: newWires,
+          },
+          selectedIds: importedIds,
+          activeWireDraft: null,
+          placingType: null,
+          placingCustomICId: null,
+          placingInlineIC: null,
+          placingGroupTemplate: null,
+          viewportSyncNonce: state.viewportSyncNonce + 1,
+        };
+      }
+
+      // Append mode: if current page already has components, offset the imported circuit below them
+      let placedComps = newComponents;
+      let placedWires = newWires;
+      if (state.project.components.length > 0) {
+        let existMaxY = -Infinity;
+        for (const c of state.project.components) {
+          const b = getComponentWorldBounds(c);
+          if (b.maxY > existMaxY) existMaxY = b.maxY;
+        }
+        let impMinY = Infinity;
+        for (const c of newComponents) {
+          const b = getComponentWorldBounds(c);
+          if (b.minY < impMinY) impMinY = b.minY;
+        }
+        if (Number.isFinite(existMaxY) && Number.isFinite(impMinY) && impMinY <= existMaxY + 40) {
+          const shiftY = snapToGrid(existMaxY + 80 - impMinY, 20);
+          placedComps = newComponents.map((c) => ({ ...c, y: c.y + shiftY }));
+          placedWires = newWires.map((w) => ({
+            ...w,
+            fromPoint: { x: w.fromPoint.x, y: w.fromPoint.y + shiftY },
+            toPoint: { x: w.toPoint.x, y: w.toPoint.y + shiftY },
+            waypoints: w.waypoints.map((wp) => ({ x: wp.x, y: wp.y + shiftY })),
+          }));
+        }
+      }
+
+      const nextComponents = [...state.project.components, ...placedComps];
+      const nextWires = [...state.project.wires, ...placedWires];
+      const fit = computeFitViewport(placedComps, placedWires);
+      const updatedProject = withActivePageData(
+        state.project,
+        nextComponents,
+        nextWires
+      );
+
+      return {
+        ...pushPageHistory(state),
+        project: {
+          ...updatedProject,
+          pages: updatedProject.pages.map((p) =>
+            p.id === updatedProject.activePageId
+              ? { ...p, zoom: fit.zoom, pan: fit.pan }
+              : p
+          ),
+        },
+        selectedIds: importedIds,
+        activeWireDraft: null,
+        placingType: null,
+        placingCustomICId: null,
+        placingInlineIC: null,
+        placingGroupTemplate: null,
+        viewportSyncNonce: state.viewportSyncNonce + 1,
+      };
+    }),
 
   // --- Cross-Page Copy & Paste ---
   copySelectionToInternalClipboard: () => {
@@ -1397,9 +1860,21 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
     set((state) => {
       if ((dx === 0 && dy === 0) || ids.length === 0) return state;
 
+      const activePage = state.project.pages.find(
+        (p) => p.id === state.project.activePageId
+      );
+      const manualJunctions = activePage?.manualJunctions ?? [];
       const gridSize = state.project.settings.grid.gridSize;
       const selectedSet = new Set(ids);
       const movedComponentIds = new Set<string>();
+
+      // Snapshot electrical net IDs BEFORE moving components so wires from distinct nets
+      // NEVER overlap or merge into the same net while dragging.
+      const { wireNetId: preMoveWireNetId } = computeElectricalNetIds(
+        state.project.wires,
+        state.project.components,
+        manualJunctions
+      );
 
       // Snapshot wire polylines & endpoints BEFORE moving components (for axis & T-junction tracking)
       const prevPolylines = new Map<string, Point[]>();
@@ -1437,8 +1912,74 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       };
 
       const directlyMovedWireIds = new Set<string>();
+      const rigidlyMovedWireIds = new Set<string>();
 
-      const updatedWires = state.project.wires.map((wire) => {
+      // Precompute all pin tips after move for real-time pin-collision detection during drag
+      const nextAllPins = computeElectricalNetIds(
+        state.project.wires,
+        nextComponents,
+        []
+      ).allPins;
+
+      const getOtherPinPoints = (
+        fromPin: PinRef | null | undefined,
+        toPin: PinRef | null | undefined
+      ): Point[] =>
+        nextAllPins
+          .filter((p) => {
+            if (fromPin && p.componentId === fromPin.componentId && p.pinId === fromPin.pinId) {
+              return false;
+            }
+            if (toPin && p.componentId === toPin.componentId && p.pinId === toPin.pinId) {
+              return false;
+            }
+            return true;
+          })
+          .map((p) => p.point);
+
+      const violatesPinOutwardStub = (
+        poly: Point[],
+        pin: PinRef | null | undefined,
+        isStart: boolean
+      ): boolean => {
+        if (!pin || poly.length < 2) return false;
+        const stub = getPinLeadOutPoint(nextComponents, pin, gridSize);
+        const pinPt = isStart ? poly[0] : poly[poly.length - 1];
+        const adjPt = isStart ? poly[1] : poly[poly.length - 2];
+        if (!stub || pointsEqual(stub, pinPt)) return false;
+        const rdx = stub.x - pinPt.x;
+        const rdy = stub.y - pinPt.y;
+        const adx = adjPt.x - pinPt.x;
+        const ady = adjPt.y - pinPt.y;
+        return rdx * adx + rdy * ady <= 0 || Math.abs(rdx * ady - rdy * adx) > 1;
+      };
+
+      // Check if `pt` touches any wire that is NOT exclusively attached to `movedComponentIds`
+      const isPointTouchingStationaryWire = (pt: Point, selfWireId: string): boolean => {
+        for (const other of state.project.wires) {
+          if (other.id === selfWireId) continue;
+          const otherFromMoving = Boolean(
+            other.fromPin && movedComponentIds.has(other.fromPin.componentId)
+          );
+          const otherToMoving = Boolean(
+            other.toPin && movedComponentIds.has(other.toPin.componentId)
+          );
+          // If the other wire only has moving/unpinned endpoints, it moves with us — not stationary
+          const otherHasStationaryPin =
+            (other.fromPin && !otherFromMoving) || (other.toPin && !otherToMoving);
+          if (!otherHasStationaryPin && (otherFromMoving || otherToMoving)) continue;
+
+          const otherPoly = prevPolylines.get(other.id);
+          if (otherPoly && otherPoly.length >= 2 && isPointOnPolyline(pt, otherPoly, 2.5)) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const updatedWires: Wire[] = [];
+      for (let wi = 0; wi < state.project.wires.length; wi++) {
+        const wire = state.project.wires[wi];
         // Use strictly explicit pin attachments only (never silently bind an unpinned wire to an overlapping pin)
         const effectiveFromPin = wire.fromPin ?? null;
         const effectiveToPin = wire.toPin ?? null;
@@ -1453,10 +1994,25 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         const canRigidTranslate =
           (!effectiveFromPin || fromMoving) && (!effectiveToPin || toMoving);
 
-        // Case 1: Both endpoints move, OR wire is selected with no endpoint pinned to an unmoved component -> rigid translation
-        if ((isWireSelected && canRigidTranslate) || (fromMoving && toMoving)) {
+        // Pin-to-floating-free-end wire (not anchored to any stationary wire): translate rigidly
+        // with the moving component so it never leaves a floating tail or folds into a U-shaped whisker.
+        const isFloatingPinStub =
+          (fromMoving &&
+            !effectiveToPin &&
+            !isPointTouchingStationaryWire(wire.toPoint, wire.id)) ||
+          (toMoving &&
+            !effectiveFromPin &&
+            !isPointTouchingStationaryWire(wire.fromPoint, wire.id));
+
+        // Case 1: Both endpoints move, OR floating pin stub, OR selected wire with no stationary pinned end -> rigid translation
+        if (
+          (isWireSelected && canRigidTranslate) ||
+          (fromMoving && toMoving) ||
+          isFloatingPinStub
+        ) {
           directlyMovedWireIds.add(wire.id);
-          return {
+          rigidlyMovedWireIds.add(wire.id);
+          updatedWires.push({
             ...wire,
             fromPin: effectiveFromPin,
             toPin: effectiveToPin,
@@ -1470,7 +2026,8 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
               x: wp.x + dx,
               y: wp.y + dy,
             })),
-          };
+          });
+          continue;
         }
 
         // Case 2: Only one endpoint is attached to a moving component
@@ -1518,15 +2075,59 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
             }
           }
 
-          // Guarantee non-diagonal wires stay strictly orthogonal (90°) while dragging:
-          // if sliding waypoints left any diagonal segment, re-route cleanly with A* obstacle avoidance.
+          // Prevent a pin-to-free wire from collapsing to 0 length when dragged onto its free end
+          let adjustedFromPoint = wire.fromPoint;
+          let adjustedToPoint = wire.toPoint;
+          if (fromMoving && effectiveFromPin && !effectiveToPin && pointsEqual(resolvedNewFrom, resolvedNewTo, 1)) {
+            const stub = getPinLeadOutPoint(nextComponents, effectiveFromPin, gridSize);
+            if (stub) {
+              resolvedNewTo = stub;
+              adjustedToPoint = stub;
+            }
+          } else if (toMoving && effectiveToPin && !effectiveFromPin && pointsEqual(resolvedNewFrom, resolvedNewTo, 1)) {
+            const stub = getPinLeadOutPoint(nextComponents, effectiveToPin, gridSize);
+            if (stub) {
+              resolvedNewFrom = stub;
+              adjustedFromPoint = stub;
+            }
+          }
+
+          // Guarantee non-diagonal wires stay strictly orthogonal (90°), respect outward pin stubs,
+          // and avoid component bodies, other pins, and OTHER-NET wires in real time while dragging.
           if (!wire.isDiagonal) {
             const candidate = simplifyOrthogonalPolyline([
               resolvedNewFrom,
               ...nextWaypoints,
               resolvedNewTo,
             ]);
-            if (!isPolylineStrictlyOrthogonal(candidate)) {
+            const myNetId = preMoveWireNetId.get(wire.id);
+            const currentOtherWires = [
+              ...updatedWires,
+              ...state.project.wires.slice(wi + 1),
+            ];
+            const otherNetWires = currentOtherWires.filter(
+              (cw) => myNetId === undefined || preMoveWireNetId.get(cw.id) !== myNetId
+            );
+            const otherPinPts = [
+              ...getOtherPinPoints(effectiveFromPin, effectiveToPin),
+              ...collectOtherNetFloatingEndpoints(
+                currentOtherWires,
+                nextComponents,
+                preMoveWireNetId,
+                myNetId
+              ),
+            ];
+            const needsReroute =
+              !isPolylineStrictlyOrthogonal(candidate) ||
+              (fromMoving && violatesPinOutwardStub(candidate, effectiveFromPin, true)) ||
+              (toMoving && violatesPinOutwardStub(candidate, effectiveToPin, false)) ||
+              hasWireRoutingAnomaly(candidate, nextComponents, {
+                fromPin: effectiveFromPin,
+                toPin: effectiveToPin,
+                forbiddenWires: otherNetWires,
+                blockedPoints: otherPinPts,
+              });
+            if (needsReroute) {
               const routed = routeOrthogonalAStar(
                 resolvedNewFrom,
                 resolvedNewTo,
@@ -1535,6 +2136,8 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
                   gridSize,
                   fromPin: effectiveFromPin,
                   toPin: effectiveToPin,
+                  forbiddenWires: otherNetWires,
+                  blockedPoints: otherPinPts,
                 }
               );
               const clean = simplifyOrthogonalPolyline([resolvedNewFrom, ...routed]);
@@ -1544,70 +2147,116 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
             }
           }
 
-          return {
+          updatedWires.push({
             ...wire,
             fromPin: effectiveFromPin,
             toPin: effectiveToPin,
+            fromPoint: effectiveFromPin ? wire.fromPoint : adjustedFromPoint,
+            toPoint: effectiveToPin ? wire.toPoint : adjustedToPoint,
             waypoints: nextWaypoints,
-          };
+            directSegments: true,
+          });
+          continue;
         }
 
-        return wire;
-      });
+        updatedWires.push(wire);
+      }
 
       const syncedWires = syncWiresForComponents(updatedWires, nextComponents);
 
-      // Case 3: T-junction child wires whose unpinned endpoint sat on a moved parent wire's segment
+      // Case 3: T-junction child wires whose unpinned endpoint sat on a moved parent wire's segment.
+      // Always keep the branch endpoint attached to the parent wire's new polyline so it never detaches/floats.
       const nextPolylines = new Map<string, Point[]>();
+      const syncedWireById = new Map<string, Wire>();
       for (const w of syncedWires) {
         nextPolylines.set(w.id, getWirePolyline(w, nextComponents));
+        syncedWireById.set(w.id, w);
       }
 
       const findJunctionShift = (pt: Point, childWireId: string): Point | null => {
+        const childNetId = preMoveWireNetId.get(childWireId);
         for (const parentId of directlyMovedWireIds) {
           if (parentId === childWireId) continue;
+          // Only follow parent wires belonging to the SAME pre-move electrical net
+          if (childNetId !== undefined && preMoveWireNetId.get(parentId) !== childNetId) {
+            continue;
+          }
           const prevPts = prevPolylines.get(parentId);
           const nextPts = nextPolylines.get(parentId);
-          if (!prevPts || !nextPts || prevPts.length < 2) continue;
+          const parentWire = syncedWireById.get(parentId);
+          if (!prevPts || !nextPts || !parentWire || prevPts.length < 2 || nextPts.length < 2) {
+            continue;
+          }
 
+          if (!isPointOnPolyline(pt, prevPts, 2.5)) continue;
+
+          // First try matching-segment shift if the shifted point still lies on nextPts
           for (let i = 0; i < prevPts.length - 1; i++) {
             const a = prevPts[i];
             const b = prevPts[i + 1];
             if (!isPointOnSegment(pt, a, b, 2)) continue;
 
-            // Compute shift of the matching segment after move
             if (i + 1 < nextPts.length) {
               const na = nextPts[i];
               const nb = nextPts[i + 1];
               const isHoriz = Math.abs(a.y - b.y) <= 1 && Math.abs(na.y - nb.y) <= 1;
               const isVert = Math.abs(a.x - b.x) <= 1 && Math.abs(na.x - nb.x) <= 1;
+              let shiftedCandidate: Point | null = null;
               if (isHoriz) {
                 const segDy = na.y - a.y;
                 const segDx = na.x - a.x === nb.x - b.x ? na.x - a.x : 0;
                 if (segDx !== 0 || segDy !== 0) {
-                  return { x: pt.x + segDx, y: pt.y + segDy };
+                  shiftedCandidate = { x: pt.x + segDx, y: pt.y + segDy };
                 }
               } else if (isVert) {
                 const segDx = na.x - a.x;
                 const segDy = na.y - a.y === nb.y - b.y ? na.y - a.y : 0;
                 if (segDx !== 0 || segDy !== 0) {
-                  return { x: pt.x + segDx, y: pt.y + segDy };
+                  shiftedCandidate = { x: pt.x + segDx, y: pt.y + segDy };
                 }
               } else {
                 const segDx = na.x - a.x;
                 const segDy = na.y - a.y;
                 if (segDx !== 0 || segDy !== 0) {
-                  return { x: pt.x + segDx, y: pt.y + segDy };
+                  shiftedCandidate = { x: pt.x + segDx, y: pt.y + segDy };
                 }
               }
+              if (shiftedCandidate && isPointOnPolyline(shiftedCandidate, nextPts, 2)) {
+                return shiftedCandidate;
+              }
             }
+          }
+
+          // If pt is still on the parent's new polyline AND did not get swallowed by a moving pin tip,
+          // no move is needed.
+          const swallowedByParentPin =
+            (Boolean(parentWire.fromPin) && pointsEqual(pt, nextPts[0], 1.5)) ||
+            (Boolean(parentWire.toPin) &&
+              pointsEqual(pt, nextPts[nextPts.length - 1], 1.5));
+          if (!swallowedByParentPin && isPointOnPolyline(pt, nextPts, 2)) {
+            return null;
+          }
+
+          // Otherwise, pt detached from the parent wire (or hit its moving pin tip) -> snap onto the
+          // nearest valid grid point on the parent's new polyline (preferring the outward stub over a pin tip)
+          const snapped = snapBranchEndpointToParentWire(
+            parentWire,
+            nextPts,
+            pt,
+            nextComponents,
+            gridSize
+          );
+          if (snapped && !pointsEqual(snapped, pt, 0.5)) {
+            return snapped;
           }
         }
         return null;
       };
 
       const finalWires = syncedWires.map((wire) => {
-        if (directlyMovedWireIds.has(wire.id)) return wire;
+        // Skip only rigidly translated wires; wires that moved at one pinned end (Case 2)
+        // STILL need their unpinned T-branch end to follow its parent wire!
+        if (rigidlyMovedWireIds.has(wire.id)) return wire;
 
         let changed = false;
         let nextFrom = wire.fromPoint;
@@ -1647,30 +2296,105 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
 
         let finalWps = nextWaypoints;
         if (changed && !wire.isDiagonal) {
+          const resolvedFrom = wire.fromPin
+            ? (resolvePinPosition(
+                nextComponents,
+                wire.fromPin.componentId,
+                wire.fromPin.pinId
+              ) ?? nextFrom)
+            : nextFrom;
+          const resolvedTo = wire.toPin
+            ? (resolvePinPosition(
+                nextComponents,
+                wire.toPin.componentId,
+                wire.toPin.pinId
+              ) ?? nextTo)
+            : nextTo;
           const candidate = simplifyOrthogonalPolyline([
-            nextFrom,
+            resolvedFrom,
             ...nextWaypoints,
-            nextTo,
+            resolvedTo,
           ]);
-          if (!isPolylineStrictlyOrthogonal(candidate)) {
-            const routed = routeOrthogonalAStar(nextFrom, nextTo, nextComponents, {
+          const myNetId = preMoveWireNetId.get(wire.id);
+          const otherWires = syncedWires.filter((cw) => cw.id !== wire.id);
+          const otherNetWires = otherWires.filter(
+            (cw) => myNetId === undefined || preMoveWireNetId.get(cw.id) !== myNetId
+          );
+          const otherPinPts = [
+            ...getOtherPinPoints(wire.fromPin, wire.toPin),
+            ...collectOtherNetFloatingEndpoints(
+              otherWires,
+              nextComponents,
+              preMoveWireNetId,
+              myNetId
+            ),
+          ];
+          const needsReroute =
+            !isPolylineStrictlyOrthogonal(candidate) ||
+            hasWireRoutingAnomaly(candidate, nextComponents, {
+              fromPin: wire.fromPin,
+              toPin: wire.toPin,
+              forbiddenWires: otherNetWires,
+              blockedPoints: otherPinPts,
+            });
+          if (needsReroute) {
+            const routed = routeOrthogonalAStar(resolvedFrom, resolvedTo, nextComponents, {
               gridSize,
               fromPin: wire.fromPin,
               toPin: wire.toPin,
+              forbiddenWires: otherNetWires,
+              blockedPoints: otherPinPts,
             });
-            finalWps = simplifyOrthogonalPolyline([nextFrom, ...routed]).slice(1, -1);
+            finalWps = simplifyOrthogonalPolyline([resolvedFrom, ...routed]).slice(1, -1);
           } else {
             finalWps = candidate.slice(1, -1);
           }
         }
 
         return changed
-          ? { ...wire, fromPoint: nextFrom, toPoint: nextTo, waypoints: finalWps }
+          ? {
+              ...wire,
+              fromPoint: nextFrom,
+              toPoint: nextTo,
+              waypoints: finalWps,
+              directSegments: true,
+            }
           : wire;
       });
 
       return {
         project: withActivePageData(state.project, nextComponents, finalWires),
+      };
+    }),
+
+  finalizeComponentMove: (movedIds) =>
+    set((state) => {
+      if (movedIds.length === 0) return state;
+      const compIdSet = new Set(state.project.components.map((c) => c.id));
+      const movedCompIds = new Set(movedIds.filter((id) => compIdSet.has(id)));
+      if (movedCompIds.size === 0) return state;
+
+      const activePage = state.project.pages.find(
+        (p) => p.id === state.project.activePageId
+      );
+      const manualJunctions = activePage?.manualJunctions ?? [];
+      const gridSize = state.project.settings.grid.gridSize;
+
+      const repairedWires = repairAnomalousWiresAfterMove(
+        movedCompIds,
+        state.project.components,
+        state.project.wires,
+        manualJunctions,
+        gridSize
+      );
+
+      if (repairedWires === state.project.wires) return state;
+      return {
+        project: withActivePageData(
+          state.project,
+          state.project.components,
+          repairedWires
+        ),
       };
     }),
 
@@ -2150,50 +2874,191 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
     const activePage = state.project.pages.find(
       (p) => p.id === state.project.activePageId
     );
-    const manualJunctions = activePage?.manualJunctions ?? [];
+    let manualJunctions = activePage?.manualJunctions ?? [];
     const gridSize = state.project.settings.grid.gridSize;
-    const components = state.project.components;
+    let components = state.project.components;
+    let workingWires = allWires;
 
-    // 1. Snapshot electrical net IDs BEFORE beautification so we NEVER short-circuit distinct nets
-    const { wireNetId, allPins } = computeElectricalNetIds(
-      allWires,
+    // 1. Snapshot electrical net IDs & T-branch relationships BEFORE compaction/beautification
+    //    so we NEVER short-circuit distinct nets or lose T-branch attachments.
+    const { wireNetId } = computeElectricalNetIds(
+      workingWires,
+      components,
+      manualJunctions
+    );
+
+    const oldPolyById = new Map<string, Point[]>();
+    for (const w of workingWires) {
+      oldPolyById.set(w.id, getWirePolyline(w, components));
+    }
+
+    // 1b. When running page-wide beautify (no individual wires selected), run pin-aligned
+    //     2D column compaction (aligning connected pins & squeezing wide horizontal gaps to 20px).
+    let compactedMovedCount = 0;
+    const isPageWide =
+      (!targetWireIds || targetWireIds.length === 0) && selectedWireIds.length === 0;
+    if (isPageWide && components.length > 1) {
+      const compacted = compactComponentLayout(
+        components,
+        workingWires,
+        manualJunctions,
+        { maxColGap: 20, maxRowGap: 20, gridSize: 20 }
+      );
+      if (compacted.movedCount > 0) {
+        components = compacted.components;
+        workingWires = syncWiresForComponents(compacted.wires, components);
+        manualJunctions = compacted.manualJunctions;
+        compactedMovedCount = compacted.movedCount;
+      }
+    }
+
+    const { allPins } = computeElectricalNetIds(
+      workingWires,
       components,
       manualJunctions
     );
 
     // 2. Keep static (diagonal or non-target) wires fixed first; temporarily release target wires
     //    and re-route them sequentially while registering each committed route into the obstacle map.
+    //    Order parent wires before dependent T-branch child wires so branch endpoints re-snap cleanly.
     const staticWires: Wire[] = [];
     const targetIndices: number[] = [];
-    for (let i = 0; i < allWires.length; i++) {
-      const w = allWires[i];
+    const targetWireIdSet = new Set<string>();
+    for (let i = 0; i < workingWires.length; i++) {
+      const w = workingWires[i];
       if (targetSet.has(w.id) && !w.isDiagonal) {
         targetIndices.push(i);
+        targetWireIdSet.add(w.id);
       } else {
         staticWires.push(w);
       }
     }
 
-    if (targetIndices.length === 0) return 0;
+    if (targetIndices.length === 0 && compactedMovedCount === 0) return 0;
+
+    // Detect T-branch parent relationships among target wires (using pre-compaction polylines)
+    const branchDeps = new Map<
+      string,
+      Array<{ end: 'from' | 'to'; parentWireId: string; oldBranchPt: Point }>
+    >();
+    for (const idx of targetIndices) {
+      const child = workingWires[idx];
+      const childPoly = oldPolyById.get(child.id);
+      if (!childPoly || childPoly.length < 2) continue;
+      const deps: Array<{ end: 'from' | 'to'; parentWireId: string; oldBranchPt: Point }> = [];
+      if (!child.fromPin) {
+        const pt = childPoly[0];
+        for (const pid of targetWireIdSet) {
+          if (pid === child.id) continue;
+          const pPoly = oldPolyById.get(pid);
+          if (pPoly && isPointOnPolyline(pt, pPoly, 2.5)) {
+            deps.push({ end: 'from', parentWireId: pid, oldBranchPt: child.fromPoint });
+            break;
+          }
+        }
+      }
+      if (!child.toPin) {
+        const pt = childPoly[childPoly.length - 1];
+        for (const pid of targetWireIdSet) {
+          if (pid === child.id) continue;
+          const pPoly = oldPolyById.get(pid);
+          if (pPoly && isPointOnPolyline(pt, pPoly, 2.5)) {
+            deps.push({ end: 'to', parentWireId: pid, oldBranchPt: child.toPoint });
+            break;
+          }
+        }
+      }
+      if (deps.length > 0) {
+        branchDeps.set(child.id, deps);
+      }
+    }
+
+    // Sort so non-branch parent wires are routed before dependent branch wires,
+    // and within each group route shorter direct connections BEFORE long outer feedback loops.
+    const wireDist = (i: number): number => {
+      const { start, end } = getWireEndpoints(workingWires[i], components);
+      return Math.abs(start.x - end.x) + Math.abs(start.y - end.y);
+    };
+    const parentTargetIndices = targetIndices
+      .filter((i) => !branchDeps.has(workingWires[i].id))
+      .sort((a, b) => wireDist(a) - wireDist(b));
+    const branchTargetIndices = targetIndices
+      .filter((i) => branchDeps.has(workingWires[i].id))
+      .sort((a, b) => wireDist(a) - wireDist(b));
+    const orderedTargetIndices = [...parentTargetIndices, ...branchTargetIndices];
 
     const committedWires: Wire[] = [...staticWires];
-    const nextWires: Wire[] = [...allWires];
+    const nextWires: Wire[] = [...workingWires];
     let updatedCount = 0;
 
-    for (const idx of targetIndices) {
-      const wire = allWires[idx];
+    for (const idx of orderedTargetIndices) {
+      let wire = nextWires[idx];
       const myNetId = wireNetId.get(wire.id);
+
+      // If this wire is a T-branch whose parent wire was re-routed, re-snap its branch endpoint onto the new parent polyline
+      const deps = branchDeps.get(wire.id);
+      let branchSnapped = false;
+      if (deps) {
+        for (const dep of deps) {
+          const updatedParent = nextWires.find((w) => w.id === dep.parentWireId);
+          if (!updatedParent) continue;
+          const newParentPoly = getWirePolyline(updatedParent, components);
+          const currPt = dep.end === 'from' ? wire.fromPoint : wire.toPoint;
+          if (!isPointOnPolyline(currPt, newParentPoly, 2)) {
+            const snapped = snapBranchEndpointToParentWire(
+              updatedParent,
+              newParentPoly,
+              dep.oldBranchPt,
+              components,
+              gridSize
+            );
+            if (snapped && !pointsEqual(snapped, currPt, 0.5)) {
+              wire =
+                dep.end === 'from'
+                  ? { ...wire, fromPoint: snapped }
+                  : { ...wire, toPoint: snapped };
+              branchSnapped = true;
+            }
+          }
+        }
+      }
+
       const { start, end } = getWireEndpoints(wire, components);
       if (pointsEqual(start, end)) {
         committedWires.push(wire);
         continue;
       }
 
-      // Block ALL component pin tip coordinates except this wire's own `start` and `end`
-      // so broken wires that previously mowed over adjacent IC pins are ALWAYS detoured cleanly.
-      const blockedPinPoints = allPins
-        .filter((p) => !pointsEqual(p.point, start, 1.5) && !pointsEqual(p.point, end, 1.5))
-        .map((p) => p.point);
+      // Block ALL component pin tip coordinates (excluding ONLY this wire's own attached fromPin/toPin
+      // by pin identity, NOT blindly by coordinate — so unpinned ends/corners hitting another pin are caught)
+      // PLUS all other-net floating (unconnected) wire endpoints.
+      const blockedPinPoints = [
+        ...allPins
+          .filter((p) => {
+            if (
+              wire.fromPin &&
+              p.componentId === wire.fromPin.componentId &&
+              p.pinId === wire.fromPin.pinId
+            ) {
+              return false;
+            }
+            if (
+              wire.toPin &&
+              p.componentId === wire.toPin.componentId &&
+              p.pinId === wire.toPin.pinId
+            ) {
+              return false;
+            }
+            return true;
+          })
+          .map((p) => p.point),
+        ...collectOtherNetFloatingEndpoints(
+          committedWires,
+          components,
+          wireNetId,
+          myNetId
+        ),
+      ];
 
       // Committed wires belonging to OTHER nets: parallel overlap is strictly forbidden (#7, #9)
       const otherNetWires = committedWires.filter(
@@ -2213,7 +3078,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         gridSize,
       });
 
-      const routed = routeOrthogonalAStar(start, end, components, {
+      let routed = routeOrthogonalAStar(start, end, components, {
         wires: sameNetWires,
         forbiddenWires: otherNetWires,
         blockedPoints: blockedPinPoints,
@@ -2222,6 +3087,31 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
         fromPin: wire.fromPin,
         toPin: wire.toPin,
       });
+
+      // If tight spacing prevented a 20px strict route, retry cleanly on 10px fine subgrid
+      if (routed.length === 0 && gridSize > 10) {
+        routed = routeOrthogonalAStar(start, end, components, {
+          wires: sameNetWires,
+          forbiddenWires: otherNetWires,
+          blockedPoints: blockedPinPoints,
+          strictAvoidance: true,
+          gridSize: 10,
+          fromPin: wire.fromPin,
+          toPin: wire.toPin,
+        });
+      }
+
+      // When a wire's branch endpoint was snapped or components were compacted, never leave it floating:
+      // fall back to obstacle- & pin-avoiding route on 10px grid if strict other-net lane was full.
+      if (routed.length === 0 && (branchSnapped || compactedMovedCount > 0)) {
+        routed = routeOrthogonalAStar(start, end, components, {
+          wires: sameNetWires,
+          blockedPoints: blockedPinPoints,
+          gridSize: Math.min(gridSize, 10),
+          fromPin: wire.fromPin,
+          toPin: wire.toPin,
+        });
+      }
 
       // If strict A* found no short-free path, keep the original wire safely unchanged
       if (routed.length === 0) {
@@ -2239,6 +3129,7 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       }
 
       const unchanged =
+        !branchSnapped &&
         alreadyClean &&
         prevPoly.length === simplified.length &&
         prevPoly.every((p, i) => pointsEqual(p, simplified[i], 0.5));
@@ -2260,14 +3151,24 @@ export const useCircuitStore = create<CircuitStoreState>((set, get) => ({
       updatedCount += 1;
     }
 
-    if (updatedCount === 0) return 0;
+    if (updatedCount === 0 && compactedMovedCount === 0) return 0;
 
-    set((s) => ({
-      ...pushPageHistory(s),
-      project: withActivePageData(s.project, s.project.components, nextWires),
-    }));
+    set((s) => {
+      const updatedProject = withActivePageData(s.project, components, nextWires);
+      return {
+        ...pushPageHistory(s),
+        project: {
+          ...updatedProject,
+          pages: updatedProject.pages.map((p) =>
+            p.id === updatedProject.activePageId
+              ? { ...p, manualJunctions }
+              : p
+          ),
+        },
+      };
+    });
 
-    return updatedCount;
+    return Math.max(updatedCount, compactedMovedCount);
   },
 
   addCustomICTemplate: (template) =>

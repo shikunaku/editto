@@ -106,6 +106,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
     addComponent,
     placeGroupTemplate,
     moveElementsByDelta,
+    finalizeComponentMove,
     updateComponent,
     updateGridSettings,
     updateActivePageViewport,
@@ -293,7 +294,12 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
           return;
         }
 
-        if (dragState.kind === 'marquee') {
+        // On component drag drop, inspect connected wires and re-route ONLY those with genuine anomalies
+    if (dragState.kind === 'move_group' && dragState.hasMoved) {
+      finalizeComponentMove(dragState.movingIds);
+    }
+
+    if (dragState.kind === 'marquee') {
           const dist = Math.hypot(
             e.clientX - dragState.startClientX,
             e.clientY - dragState.startClientY
@@ -693,6 +699,11 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       if (placingType || placingGroupTemplate) setPlacingComponent(null);
     }
 
+    // On component drag drop, inspect connected wires and re-route ONLY those with genuine anomalies
+    if (dragState.kind === 'move_group' && dragState.hasMoved) {
+      finalizeComponentMove(dragState.movingIds);
+    }
+
     if (dragState.kind === 'marquee') {
       if (dragState.hasMoved) {
         const rect = boundsFromPoints(dragState.startWorld, dragState.currentWorld);
@@ -763,6 +774,7 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
     cancelWire,
     clearSelection,
     dragState,
+    finalizeComponentMove,
     gridSize,
     placingGroupTemplate,
     placingType,

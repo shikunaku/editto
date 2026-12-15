@@ -1,6 +1,7 @@
 import React from 'react';
 import { DEFAULT_STROKE_WIDTH } from '../../constants/grid';
 import type { ICFrameData } from '../../types/circuit';
+import { FormattedSvgText } from './FormattedSvgText';
 
 interface ICInternalFrameProps {
   frameData: ICFrameData;
@@ -98,16 +99,14 @@ export const ICTerminalSymbol: React.FC<ICTerminalProps> = ({
         strokeWidth={DEFAULT_STROKE_WIDTH}
       />
       {caption && (
-        <text
+        <FormattedSvgText
+          text={caption}
           x={0}
-          y={-10}
+          y={-11}
           textAnchor="middle"
-          fill="#000000"
           fontFamily={fontFamily}
-          fontSize={fontSizePx * 0.9}
-        >
-          {caption}
-        </text>
+          fontSizePx={fontSizePx * 0.88}
+        />
       )}
     </g>
   );

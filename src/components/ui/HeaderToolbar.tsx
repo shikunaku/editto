@@ -12,6 +12,7 @@ import {
   Redo2,
   Save,
   Settings2,
+  Sparkles,
   Trash2,
   Undo2,
   Wand2,
@@ -54,6 +55,7 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
     setPlacingComponent,
     setDefaultSettingsModalOpen,
     setAboutModalOpen,
+    setAiImportModalOpen,
     undo,
     redo,
     updateGridSettings,
@@ -211,6 +213,20 @@ export const HeaderToolbar: React.FC<HeaderToolbarProps> = ({
             title={isCircuitPage ? 'グリッド表示切替' : '回路図ページのみ使用可能'}
           >
             <Grid className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setAiImportModalOpen(true)}
+            disabled={!isCircuitPage}
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-xs font-medium text-indigo-700 bg-indigo-50/70 hover:bg-indigo-100 disabled:opacity-35 disabled:pointer-events-none transition-colors"
+            title={
+              isCircuitPage
+                ? '外部AI（Gemini / ChatGPT等）が出力したJSONから回路図を自動生成'
+                : '回路図ページのみ使用可能'
+            }
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">回路生成</span>
           </button>
           <button
             type="button"

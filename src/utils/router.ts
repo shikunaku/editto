@@ -158,7 +158,9 @@ function getComponentBodyLocalBounds(comp: CircuitComponent): Bounds | null {
     case 'ff_t':
     case 'jk_ff':
     case 'jk_ff_std':
-      return { minX: -42, minY: -42, maxX: 42, maxY: 42, width: 84, height: 84 };
+      // Extend obstacle bounds up to ±56 (just inside pin tips at ±60) so 10px/5px subgrid
+      // wires never cut across the component's horizontal/vertical pin stems at ±50.
+      return { minX: -56, minY: -56, maxX: 56, maxY: 56, width: 112, height: 112 };
 
     case 'logic_and_mil':
     case 'logic_or_mil':
@@ -170,17 +172,18 @@ function getComponentBodyLocalBounds(comp: CircuitComponent): Bounds | null {
     case 'logic_nand_jis':
     case 'logic_nor_jis': {
       const hh = comp.inputCount === 4 ? 46 : 26;
-      return { minX: -36, minY: -hh, maxX: 36, maxY: hh, width: 72, height: hh * 2 };
+      // Extend horizontal obstacle up to ±54 (just inside pin tips at ±60) so 5px/10px wires never cut pin stems
+      return { minX: -54, minY: -hh, maxX: 54, maxY: hh, width: 108, height: hh * 2 };
     }
 
     case 'logic_xor_mil':
     case 'logic_xor_jis':
-      return { minX: -36, minY: -26, maxX: 36, maxY: 26, width: 72, height: 52 };
+      return { minX: -54, minY: -26, maxX: 54, maxY: 26, width: 108, height: 52 };
 
     case 'logic_not_mil':
     case 'logic_not_jis':
     case 'logic_schmitt_not':
-      return { minX: -32, minY: -20, maxX: 32, maxY: 20, width: 64, height: 40 };
+      return { minX: -36, minY: -20, maxX: 36, maxY: 20, width: 72, height: 40 };
 
     case 'opamp':
       return { minX: -36, minY: -32, maxX: 36, maxY: 32, width: 72, height: 64 };
@@ -351,11 +354,16 @@ export function polylineHitsAnyBlockedPoint(
 }
 
 /**
- * Compute electrical net IDs for all wires and pins BEFORE routing/beautification,
- * using the exact same junction & endpoint connectivity rules as logicEvaluator.
- * Used to guarantee beautifyWires & rotation routing NEVER short-circuit distinct nets.
+ * Internal helper: build electrical net equivalence classes (Union-Find) from:
+ * 1. Wire endpoint-to-endpoint joins
+ * 2. Explicit T-junctions (unpinned wire endpoint landing on another wire's segment)
+ * 3. User-toggled manual junctions (`manualJunctions`)
+ * 4. Explicit pin-to-wire attachments (`wire.fromPin` / `wire.toPin`)
+ *
+ * Has zero circular dependency on `computeJunctionPoints` and serves as the single
+ * source of truth for both `computeElectricalNetIds` and `computeJunctionPoints`.
  */
-export function computeElectricalNetIds(
+function buildElectricalNets(
   wires: Wire[],
   components: CircuitComponent[],
   manualJunctions: Point[] = []
@@ -363,6 +371,7 @@ export function computeElectricalNetIds(
   wireNetId: Map<string, number>;
   pinNetId: Map<string, number>;
   allPins: Array<{ key: string; componentId: string; pinId: string; point: Point; netId: number }>;
+  wirePolys: Array<{ nodeIdx: number; wireId: string; wire: Wire; points: Point[] }>;
 } {
   const pinList: Array<{ key: string; componentId: string; pinId: string; point: Point }> = [];
   for (const comp of components) {
@@ -378,12 +387,13 @@ export function computeElectricalNetIds(
 
   const wirePolys = wires.map((w, i) => ({
     nodeIdx: pinList.length + i,
+    wireId: w.id,
     wire: w,
     points: getWirePolyline(w, components),
   }));
 
-  const total = pinList.length + wirePolys.length;
-  const parent = Array.from({ length: total }, (_, i) => i);
+  const totalNodes = pinList.length + wirePolys.length;
+  const parent = Array.from({ length: totalNodes }, (_, i) => i);
   const find = (x: number): number => {
     while (parent[x] !== x) {
       parent[x] = parent[parent[x]];
@@ -397,52 +407,71 @@ export function computeElectricalNetIds(
     if (ra !== rb) parent[ra] = rb;
   };
 
-  // NOTE: Strict explicit connection model (#3):
-  // - Two component pins merely overlapping in coordinates are NOT electrically shorted.
-  // - A wire passing over an unattached component's pin tip is NOT electrically shorted.
-  // Connections occur ONLY via: (1) explicit wire fromPin/toPin, (2) wire endpoint joins,
-  // (3) explicit T-junction / branch-corner dots (●), and (4) manualJunctions (●).
-
-  // 1. Wire endpoint-to-endpoint joins
+  // 1. Wire endpoint-to-endpoint joins & explicit T-junctions (unpinned endpoint on another wire)
   for (let i = 0; i < wirePolys.length; i++) {
-    const pa = wirePolys[i].points;
-    if (pa.length < 2) continue;
-    const endsA = [pa[0], pa[pa.length - 1]];
+    const wpA = wirePolys[i];
+    const polyA = wpA.points;
+    if (polyA.length < 2) continue;
+    const endsA = [
+      { pt: polyA[0], isPinned: Boolean(wpA.wire.fromPin) },
+      { pt: polyA[polyA.length - 1], isPinned: Boolean(wpA.wire.toPin) },
+    ];
+
     for (let j = i + 1; j < wirePolys.length; j++) {
-      const pb = wirePolys[j].points;
-      if (pb.length < 2) continue;
-      const endsB = [pb[0], pb[pb.length - 1]];
+      const wpB = wirePolys[j];
+      const polyB = wpB.points;
+      if (polyB.length < 2) continue;
+      const endsB = [
+        { pt: polyB[0], isPinned: Boolean(wpB.wire.fromPin) },
+        { pt: polyB[polyB.length - 1], isPinned: Boolean(wpB.wire.toPin) },
+      ];
+
       let connected = false;
+
+      // 1a. Endpoint-to-endpoint match
       for (const ea of endsA) {
         for (const eb of endsB) {
-          if (pointsEqual(ea, eb, 2.5)) {
+          if (pointsEqual(ea.pt, eb.pt, 2.5)) {
             connected = true;
             break;
           }
         }
         if (connected) break;
       }
-      if (connected) union(wirePolys[i].nodeIdx, wirePolys[j].nodeIdx);
+
+      // 1b. Explicit T-junction: unpinned endpoint of A on any segment of B
+      if (!connected) {
+        for (const ea of endsA) {
+          if (ea.isPinned) continue;
+          for (let k = 0; k < polyB.length - 1; k++) {
+            if (isPointOnSegment(ea.pt, polyB[k], polyB[k + 1], 2.5)) {
+              connected = true;
+              break;
+            }
+          }
+          if (connected) break;
+        }
+      }
+
+      // 1c. Explicit T-junction: unpinned endpoint of B on any segment of A
+      if (!connected) {
+        for (const eb of endsB) {
+          if (eb.isPinned) continue;
+          for (let k = 0; k < polyA.length - 1; k++) {
+            if (isPointOnSegment(eb.pt, polyA[k], polyA[k + 1], 2.5)) {
+              connected = true;
+              break;
+            }
+          }
+          if (connected) break;
+        }
+      }
+
+      if (connected) union(wpA.nodeIdx, wpB.nodeIdx);
     }
   }
 
-  // 2. Visual junctions (automatic T/branch junctions + manual '+' crossings)
-  const wireNodeById = new Map<string, number>();
-  for (const wp of wirePolys) wireNodeById.set(wp.wire.id, wp.nodeIdx);
-
-  const junctions = computeJunctionPoints(wires, components, manualJunctions);
-  for (const junc of junctions) {
-    const nodes: number[] = [];
-    for (const wid of junc.wireIds) {
-      const idx = wireNodeById.get(wid);
-      if (idx !== undefined) nodes.push(idx);
-    }
-    for (let k = 1; k < nodes.length; k++) {
-      union(nodes[0], nodes[k]);
-    }
-  }
-
-  // 2b. Explicitly guarantee electrical continuity for every manual junction dot (●)
+  // 2. User-toggled manual junctions (e.g. '+' wire crossings)
   for (const mp of manualJunctions) {
     const pt = { x: Math.round(mp.x), y: Math.round(mp.y) };
     const touchingNodes: number[] = [];
@@ -476,7 +505,7 @@ export function computeElectricalNetIds(
 
   const wireNetId = new Map<string, number>();
   for (const wp of wirePolys) {
-    wireNetId.set(wp.wire.id, find(wp.nodeIdx));
+    wireNetId.set(wp.wireId, find(wp.nodeIdx));
   }
 
   const pinNetId = new Map<string, number>();
@@ -486,6 +515,28 @@ export function computeElectricalNetIds(
     return { ...p, netId };
   });
 
+  return { wireNetId, pinNetId, allPins, wirePolys };
+}
+
+/**
+ * Compute electrical net IDs for all wires and pins BEFORE routing/beautification,
+ * using the exact same junction & endpoint connectivity rules as logicEvaluator.
+ * Used to guarantee beautifyWires & rotation routing NEVER short-circuit distinct nets.
+ */
+export function computeElectricalNetIds(
+  wires: Wire[],
+  components: CircuitComponent[],
+  manualJunctions: Point[] = []
+): {
+  wireNetId: Map<string, number>;
+  pinNetId: Map<string, number>;
+  allPins: Array<{ key: string; componentId: string; pinId: string; point: Point; netId: number }>;
+} {
+  const { wireNetId, pinNetId, allPins } = buildElectricalNets(
+    wires,
+    components,
+    manualJunctions
+  );
   return { wireNetId, pinNetId, allPins };
 }
 
@@ -544,12 +595,116 @@ export function getPinLeadOutPoint(
 }
 
 /**
+ * Collect all "floating" (unconnected) wire endpoints belonging to wires outside `currentNetId`.
+ * An endpoint is floating if it has no attached pin AND does not touch any other wire.
+ * Blocking these coordinates prevents A* routing / beautification from passing over another net's
+ * open-ended stub and accidentally short-circuiting it with a T-junction dot (●).
+ */
+export function collectOtherNetFloatingEndpoints(
+  wires: Wire[],
+  components: CircuitComponent[],
+  wireNetId: Map<string, number>,
+  currentNetId: number | undefined
+): Point[] {
+  const polylines = wires.map((w) => ({
+    wire: w,
+    points: getWirePolyline(w, components),
+  }));
+
+  const isTouchingOtherWire = (pt: Point, selfWireId: string): boolean => {
+    for (const other of polylines) {
+      if (other.wire.id === selfWireId || other.points.length < 2) continue;
+      for (let i = 0; i < other.points.length - 1; i++) {
+        if (isPointOnSegment(pt, other.points[i], other.points[i + 1], 2)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const result: Point[] = [];
+  const seen = new Set<string>();
+
+  for (const { wire, points } of polylines) {
+    if (points.length < 2) continue;
+    const netId = wireNetId.get(wire.id);
+    if (currentNetId !== undefined && netId === currentNetId) continue;
+
+    if (!wire.fromPin) {
+      const pt = points[0];
+      if (!isTouchingOtherWire(pt, wire.id)) {
+        const key = `${Math.round(pt.x)},${Math.round(pt.y)}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          result.push(pt);
+        }
+      }
+    }
+    if (!wire.toPin) {
+      const pt = points[points.length - 1];
+      if (!isTouchingOtherWire(pt, wire.id)) {
+        const key = `${Math.round(pt.x)},${Math.round(pt.y)}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          result.push(pt);
+        }
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Check whether an existing wire polyline has any genuine routing anomaly:
+ * 1. Non-orthogonal segments
+ * 2. Passes through a component body obstacle (including DIP-IC frames)
+ * 3. Passes over or has a vertex/endpoint coinciding with any blocked point
+ *    (other-net pin tip or other-net floating endpoint)
+ * 4. Overlaps collinearly with any other-net wire segment
+ */
+export function hasWireRoutingAnomaly(
+  poly: Point[],
+  components: CircuitComponent[],
+  options: {
+    fromPin?: PinRef | null;
+    toPin?: PinRef | null;
+    forbiddenWires?: Wire[];
+    blockedPoints?: Point[];
+  }
+): boolean {
+  if (poly.length < 2) return false;
+  if (!isPolylineStrictlyOrthogonal(poly)) return true;
+
+  const start = poly[0];
+  const end = poly[poly.length - 1];
+  const obstacles = getComponentObstacleRects(components, 0, [start, end], [
+    options.fromPin,
+    options.toPin,
+  ]);
+  if (polylineHitsAnyObstacle(poly, obstacles)) return true;
+
+  const blocked = options.blockedPoints ?? [];
+  if (blocked.length > 0 && polylineHitsAnyBlockedPoint(poly, blocked)) return true;
+
+  if (options.forbiddenWires && options.forbiddenWires.length > 0) {
+    const fSegs = collectWireSegments(options.forbiddenWires, components);
+    if (polylineOverlapsAnyWire(poly, fSegs)) return true;
+  }
+
+  return false;
+}
+
+/**
  * Check whether an existing wire polyline satisfies all clean-routing criteria:
  * 1. Strictly orthogonal (no diagonal segments)
  * 2. Does not intersect/penetrate any component body obstacle (including DIP-IC frames)
- * 3. Does not pass over any unrelated component pin tip
+ * 3. Does not pass over or have a bend vertex/unpinned endpoint on any blocked point
+ *    (unrelated component pin tip or other-net floating endpoint)
  * 4. Does not overlap parallelly with any other-net wire
  * 5. Exits fromPin / enters toPin straight along the outward pin stub direction
+ *    (unless the stub cell itself is blocked by another pin/floating endpoint)
  */
 export function isWireCleanOrthogonal(
   poly: Point[],
@@ -563,30 +718,17 @@ export function isWireCleanOrthogonal(
   }
 ): boolean {
   if (poly.length < 2) return true;
-  if (!isPolylineStrictlyOrthogonal(poly)) return false;
+  if (hasWireRoutingAnomaly(poly, components, options)) return false;
 
   const start = poly[0];
   const end = poly[poly.length - 1];
-  const obstacles = getComponentObstacleRects(components, 0, [start, end], [
-    options.fromPin,
-    options.toPin,
-  ]);
-  if (polylineHitsAnyObstacle(poly, obstacles)) return false;
+  const blocked = options.blockedPoints ?? [];
+  const isPointBlocked = (pt: Point) => blocked.some((bp) => pointsEqual(bp, pt, 1.5));
 
-  const blocked = (options.blockedPoints ?? []).filter(
-    (bp) => !pointsEqual(bp, start, 1.5) && !pointsEqual(bp, end, 1.5)
-  );
-  if (blocked.length > 0 && polylineHitsAnyBlockedPoint(poly, blocked)) return false;
-
-  if (options.forbiddenWires && options.forbiddenWires.length > 0) {
-    const fSegs = collectWireSegments(options.forbiddenWires, components);
-    if (polylineOverlapsAnyWire(poly, fSegs)) return false;
-  }
-
-  // Verify outward pin stub direction at start and end pins
+  // Verify outward pin stub direction at start and end pins (only if the stub itself isn't blocked)
   const step = options.gridSize ?? GRID_SIZE;
   const fromStub = getPinLeadOutPoint(components, options.fromPin, step);
-  if (fromStub && !pointsEqual(fromStub, start)) {
+  if (fromStub && !pointsEqual(fromStub, start) && !isPointBlocked(fromStub)) {
     const firstNext = poly[1];
     const reqDx = fromStub.x - start.x;
     const reqDy = fromStub.y - start.y;
@@ -599,7 +741,7 @@ export function isWireCleanOrthogonal(
   }
 
   const toStub = getPinLeadOutPoint(components, options.toPin, step);
-  if (toStub && !pointsEqual(toStub, end)) {
+  if (toStub && !pointsEqual(toStub, end) && !isPointBlocked(toStub)) {
     const lastPrev = poly[poly.length - 2];
     const reqDx = toStub.x - end.x;
     const reqDy = toStub.y - end.y;
@@ -926,8 +1068,33 @@ export function routeOrthogonalAStar(
 
   // Enforce mandatory 1-grid outward stubs: route from `routeStart` to `routeEnd`,
   // then wrap with `from` at start and `to` at end.
-  const routeStart = fromStub ?? from;
-  const routeEnd = toStub ?? to;
+  // If a stub cell itself is occupied by a blocked point, an other-net wire segment, or an
+  // obstacle body, fall back to `from`/`to` so A* immediately dodges it without creating a detour loop.
+  const isStubBlocked = (stub: Point | null): boolean => {
+    if (!stub) return false;
+    if (blockedPoints.some((bp) => pointsEqual(bp, stub, 1.5))) return true;
+    if (
+      forbiddenSegs.length > 0 &&
+      forbiddenSegs.some((seg) => isPointOnSegment(stub, seg.a, seg.b, 1.5))
+    ) {
+      return true;
+    }
+    for (const obs of obstacles) {
+      if (
+        stub.x > obs.minX + 1 &&
+        stub.x < obs.maxX - 1 &&
+        stub.y > obs.minY + 1 &&
+        stub.y < obs.maxY - 1
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const effectiveFromStub = fromStub && !isStubBlocked(fromStub) ? fromStub : null;
+  const effectiveToStub = toStub && !isStubBlocked(toStub) ? toStub : null;
+  const routeStart = effectiveFromStub ?? from;
+  const routeEnd = effectiveToStub ?? to;
 
   const wrapWithStubs = (innerFromStart: Point[]): Point[] => {
     const full = simplifyOrthogonalPolyline([from, routeStart, ...innerFromStart, routeEnd, to]);
@@ -1005,14 +1172,14 @@ export function routeOrthogonalAStar(
   // when stubs are active so A* never walks onto `to` before `toStub` (prevents 20px A->B->A whiskers #2).
   const allowedCells = new Set<string>([`${sx},${sy}`, `${gx},${gy}`]);
   const blockedCellKeys = new Set<string>();
-  if (fromStub && !pointsEqual(fromStub, from)) {
+  if (effectiveFromStub && !pointsEqual(effectiveFromStub, from)) {
     const fx = Math.round(snapToGrid(from.x, step) / step);
     const fy = Math.round(snapToGrid(from.y, step) / step);
     if (!(fx === sx && fy === sy) && !(fx === gx && fy === gy)) {
       blockedCellKeys.add(`${fx},${fy}`);
     }
   }
-  if (toStub && !pointsEqual(toStub, to)) {
+  if (effectiveToStub && !pointsEqual(effectiveToStub, to)) {
     const tx = Math.round(snapToGrid(to.x, step) / step);
     const ty = Math.round(snapToGrid(to.y, step) / step);
     if (!(tx === sx && ty === sy) && !(tx === gx && ty === gy)) {
@@ -1612,66 +1779,6 @@ function directionBucket(dx: number, dy: number): number {
 }
 
 /**
- * Build a map of coordinate key ("x,y") -> set of inward direction buckets for component pins
- * that are EXPLICITLY connected via `wire.fromPin` / `wire.toPin`.
- * Unattached pins merely overlapping a passing wire do NOT contribute a ray (#3: no accidental short dots).
- */
-function collectComponentPinRays(
-  components: CircuitComponent[],
-  wires?: Wire[]
-): Map<string, { point: Point; directions: Set<number> }> {
-  const map = new Map<string, { point: Point; directions: Set<number> }>();
-
-  let attachedPinKeys: Set<string> | null = null;
-  if (wires) {
-    attachedPinKeys = new Set<string>();
-    for (const w of wires) {
-      if (w.fromPin) attachedPinKeys.add(`${w.fromPin.componentId}:${w.fromPin.pinId}`);
-      if (w.toPin) attachedPinKeys.add(`${w.toPin.componentId}:${w.toPin.pinId}`);
-    }
-  }
-
-  for (const comp of components) {
-    const pins = getComponentPins(comp);
-    for (const pin of pins) {
-      if (!pin.side) continue;
-      if (attachedPinKeys && !attachedPinKeys.has(`${comp.id}:${pin.id}`)) {
-        continue;
-      }
-      const absPt = getAbsolutePinPosition(comp, pin);
-      const isCustomICInner = comp.type === 'custom_ic' && pin.id.endsWith('_in');
-
-      // Direction from pin tip inward into the component body (or pin box for custom_ic)
-      let localInward: Point;
-      if (pin.side === 'left') {
-        localInward = isCustomICInner ? { x: -1, y: 0 } : { x: 1, y: 0 };
-      } else if (pin.side === 'right') {
-        localInward = isCustomICInner ? { x: 1, y: 0 } : { x: -1, y: 0 };
-      } else if (pin.side === 'top') {
-        localInward = isCustomICInner ? { x: 0, y: -1 } : { x: 0, y: 1 };
-      } else {
-        localInward = isCustomICInner ? { x: 0, y: 1 } : { x: 0, y: -1 };
-      }
-
-      const worldInward = rotatePoint(localInward, comp.rotation);
-      const bucket = directionBucket(worldInward.x, worldInward.y);
-      const key = `${Math.round(absPt.x)},${Math.round(absPt.y)}`;
-      let entry = map.get(key);
-      if (!entry) {
-        entry = {
-          point: { x: Math.round(absPt.x), y: Math.round(absPt.y) },
-          directions: new Set<number>(),
-        };
-        map.set(key, entry);
-      }
-      entry.directions.add(bucket);
-    }
-  }
-
-  return map;
-}
-
-/**
  * Count the number of distinct outgoing directions radiating from `point`
  * across all wire segments AND any component pin located at `point`.
  * - Pin + 1 wire = 2 directions -> NO dot
@@ -1845,132 +1952,171 @@ export function findWireCrossings(
 }
 
 /**
- * Automatically detect explicit T-junction dots (●) PLUS any user-toggled manual junctions
- * at '+' wire crossings.
- *
- * Strict automatic black dot (●) rules:
- * - Two independent wires crossing '+' (mid-segment × mid-segment) or touching at an interior
- *   bend corner NEVER receive an automatic dot (only via `manualJunctions`).
- * - An automatic dot is generated ONLY at wire endpoints (`points[0]` or `points[last]`) when:
- *   1. An unpinned wire endpoint explicitly terminates in the interior of another wire's segment
- *      (excluding the host wire's own endpoints) and radiates in >= 3 distinct directions (T-junction), OR
- *   2. 3 or more wires explicitly terminate at the same endpoint coordinate in >= 3 distinct directions, OR
- *   3. 2 or more wires are explicitly attached to the same component pin and radiate in >= 3 directions
- *      including the pin stem.
- * - Manual junctions in `manualJunctions` are emitted wherever >= 2 distinct wires meet with >= 3 directions.
+ * Unified, net-based junction dot (●) detection:
+ * 1. Determine electrical `netId` for every wire & attached pin (endpoint joins, explicit T-junctions,
+ *    explicit pin attachments, and user-toggled `manualJunctions`).
+ * 2. Within EACH `netId` independently, collect all wire segments and attached pin inward rays.
+ * 3. Emit a black dot (●) at EVERY vertex/intersection within that `netId` where >= 3 distinct
+ *    outgoing directions radiate out (overlapping same-net segments collapse into the same direction).
+ * 4. Crossings between DIFFERENT `netId`s NEVER produce a black dot (unless in `manualJunctions`,
+ *    which merges their nets and flags the dot `isManual: true`).
  */
 export function computeJunctionPoints(
   wires: Wire[],
   components: CircuitComponent[],
   manualJunctions: Point[] = []
 ): JunctionInfo[] {
-  const polylines = wires.map((w) => ({
-    wireId: w.id,
-    wire: w,
-    points: getWirePolyline(w, components),
-  }));
-  const pinRays = collectComponentPinRays(components, wires);
+  const { wireNetId, pinNetId, wirePolys } = buildElectricalNets(
+    wires,
+    components,
+    manualJunctions
+  );
 
-  // Candidate coordinates: STRICTLY wire endpoints (start / end) only — never interior corners or crossings
-  const candidateMap = new Map<string, Point>();
-  for (const poly of polylines) {
-    if (poly.points.length < 2) continue;
-    const endpoints = [poly.points[0], poly.points[poly.points.length - 1]];
-    for (const pt of endpoints) {
-      const key = `${Math.round(pt.x)},${Math.round(pt.y)}`;
-      if (!candidateMap.has(key)) {
-        candidateMap.set(key, { x: Math.round(pt.x), y: Math.round(pt.y) });
+  const manualKeySet = new Set<string>(
+    manualJunctions.map((mp) => `${Math.round(mp.x)},${Math.round(mp.y)}`)
+  );
+
+  // Group wire polylines by netId
+  const wiresByNet = new Map<number, Array<{ wireId: string; points: Point[] }>>();
+  for (const wp of wirePolys) {
+    if (wp.points.length < 2) continue;
+    const netId = wireNetId.get(wp.wireId);
+    if (netId === undefined) continue;
+    let list = wiresByNet.get(netId);
+    if (!list) {
+      list = [];
+      wiresByNet.set(netId, list);
+    }
+    list.push({ wireId: wp.wireId, points: wp.points });
+  }
+
+  // Group attached component pin inward rays by netId
+  const attachedPinKeys = new Set<string>();
+  for (const w of wires) {
+    if (w.fromPin) attachedPinKeys.add(`${w.fromPin.componentId}:${w.fromPin.pinId}`);
+    if (w.toPin) attachedPinKeys.add(`${w.toPin.componentId}:${w.toPin.pinId}`);
+  }
+
+  const pinRaysByNet = new Map<
+    number,
+    Map<string, { point: Point; directions: Set<number> }>
+  >();
+  for (const comp of components) {
+    for (const pin of getComponentPins(comp)) {
+      if (!pin.side) continue;
+      const pKey = `${comp.id}:${pin.id}`;
+      if (!attachedPinKeys.has(pKey)) continue;
+      const netId = pinNetId.get(pKey);
+      if (netId === undefined) continue;
+
+      const absPt = getAbsolutePinPosition(comp, pin);
+      const isCustomICInner = comp.type === 'custom_ic' && pin.id.endsWith('_in');
+      let localInward: Point;
+      if (pin.side === 'left') {
+        localInward = isCustomICInner ? { x: -1, y: 0 } : { x: 1, y: 0 };
+      } else if (pin.side === 'right') {
+        localInward = isCustomICInner ? { x: 1, y: 0 } : { x: -1, y: 0 };
+      } else if (pin.side === 'top') {
+        localInward = isCustomICInner ? { x: 0, y: -1 } : { x: 0, y: 1 };
+      } else {
+        localInward = isCustomICInner ? { x: 0, y: 1 } : { x: 0, y: -1 };
       }
+
+      const worldInward = rotatePoint(localInward, comp.rotation);
+      const bucket = directionBucket(worldInward.x, worldInward.y);
+      const ptKey = `${Math.round(absPt.x)},${Math.round(absPt.y)}`;
+
+      let netPinMap = pinRaysByNet.get(netId);
+      if (!netPinMap) {
+        netPinMap = new Map();
+        pinRaysByNet.set(netId, netPinMap);
+      }
+      let entry = netPinMap.get(ptKey);
+      if (!entry) {
+        entry = {
+          point: { x: Math.round(absPt.x), y: Math.round(absPt.y) },
+          directions: new Set<number>(),
+        };
+        netPinMap.set(ptKey, entry);
+      }
+      entry.directions.add(bucket);
     }
   }
 
   const junctions: JunctionInfo[] = [];
   const emittedKeys = new Set<string>();
 
-  for (const [key, pt] of candidateMap.entries()) {
-    const unpinnedEndpointPolys: typeof polylines = [];
-    const pinnedEndpointPolys: typeof polylines = [];
-    const interiorHostPolys: typeof polylines = [];
+  for (const [netId, netWires] of wiresByNet.entries()) {
+    const netPinRays = pinRaysByNet.get(netId);
+    const candidateMap = new Map<string, Point>();
 
-    for (const poly of polylines) {
-      if (poly.points.length < 2) continue;
-      const atStart = pointsEqual(pt, poly.points[0], 1);
-      const atEnd = pointsEqual(pt, poly.points[poly.points.length - 1], 1);
-
-      if (atStart || atEnd) {
-        const isPinnedHere =
-          (atStart && Boolean(poly.wire.fromPin)) ||
-          (atEnd && Boolean(poly.wire.toPin));
-        if (isPinnedHere) {
-          pinnedEndpointPolys.push(poly);
-        } else {
-          unpinnedEndpointPolys.push(poly);
+    // 1. All vertices of all wires in this net
+    for (const wp of netWires) {
+      for (const pt of wp.points) {
+        const key = `${Math.round(pt.x)},${Math.round(pt.y)}`;
+        if (!candidateMap.has(key)) {
+          candidateMap.set(key, { x: Math.round(pt.x), y: Math.round(pt.y) });
         }
-      } else if (isPointInPolylineInterior(pt, poly.points)) {
-        interiorHostPolys.push(poly);
       }
     }
 
-    const allEndpointPolys = [...unpinnedEndpointPolys, ...pinnedEndpointPolys];
+    // 2. All interior segment-segment crossings WITHIN this same net
+    for (let i = 0; i < netWires.length; i++) {
+      const ptsA = netWires[i].points;
+      for (let j = i + 1; j < netWires.length; j++) {
+        const ptsB = netWires[j].points;
+        for (let sa = 0; sa < ptsA.length - 1; sa++) {
+          const a1 = ptsA[sa];
+          const a2 = ptsA[sa + 1];
+          const dx1 = a2.x - a1.x;
+          const dy1 = a2.y - a1.y;
+          for (let sb = 0; sb < ptsB.length - 1; sb++) {
+            const b1 = ptsB[sb];
+            const b2 = ptsB[sb + 1];
+            const dx2 = b2.x - b1.x;
+            const dy2 = b2.y - b1.y;
+            const denom = dx1 * dy2 - dy1 * dx2;
+            if (Math.abs(denom) <= 1e-6) continue;
+            const t = ((b1.x - a1.x) * dy2 - (b1.y - a1.y) * dx2) / denom;
+            const u = ((b1.x - a1.x) * dy1 - (b1.y - a1.y) * dx1) / denom;
+            if (t >= -0.01 && t <= 1.01 && u >= -0.01 && u <= 1.01) {
+              const ix = Math.round(a1.x + t * dx1);
+              const iy = Math.round(a1.y + t * dy1);
+              const key = `${ix},${iy}`;
+              if (!candidateMap.has(key)) {
+                candidateMap.set(key, { x: ix, y: iy });
+              }
+            }
+          }
+        }
+      }
+    }
 
-    // Case 1: Explicit T-junction — at least one unpinned wire endpoint lands strictly on
-    // another wire's interior segment, with >= 3 distinct outgoing directions
-    if (unpinnedEndpointPolys.length >= 1 && interiorHostPolys.length >= 1) {
-      const participating = [...allEndpointPolys, ...interiorHostPolys];
+    // 3. All attached pin tips in this net
+    if (netPinRays) {
+      for (const [key, entry] of netPinRays.entries()) {
+        if (!candidateMap.has(key)) {
+          candidateMap.set(key, entry.point);
+        }
+      }
+    }
+
+    // 4. Emit a black dot (●) at every point in this net with >= 3 distinct outgoing directions
+    for (const [key, pt] of candidateMap.entries()) {
+      if (emittedKeys.has(key)) continue;
       const { directionCount, wireIds } = analyzePointOutgoingDirections(
         pt,
-        participating
+        netWires,
+        netPinRays
       );
-      if (directionCount >= 3 && wireIds.length >= 2) {
-        junctions.push({ point: pt, wireIds });
-        emittedKeys.add(key);
-        continue;
-      }
-    }
-
-    // Case 2: 3 or more wires explicitly terminate at the same coordinate in >= 3 directions
-    if (allEndpointPolys.length >= 3) {
-      const { directionCount, wireIds } = analyzePointOutgoingDirections(
-        pt,
-        allEndpointPolys,
-        pinnedEndpointPolys.length > 0 ? pinRays : undefined
-      );
-      if (directionCount >= 3 && wireIds.length >= 3) {
-        junctions.push({ point: pt, wireIds });
-        emittedKeys.add(key);
-        continue;
-      }
-    }
-
-    // Case 3: 2 or more wires explicitly attached to the same component pin radiating in >= 3 dirs
-    if (pinnedEndpointPolys.length >= 2) {
-      const { directionCount, wireIds, hasPin } = analyzePointOutgoingDirections(
-        pt,
-        allEndpointPolys,
-        pinRays
-      );
-      if (hasPin && directionCount >= 3 && wireIds.length >= 2) {
-        junctions.push({ point: pt, wireIds });
+      if (directionCount >= 3 && wireIds.length >= 1) {
+        junctions.push({
+          point: pt,
+          wireIds,
+          isManual: manualKeySet.has(key) || undefined,
+        });
         emittedKeys.add(key);
       }
-    }
-  }
-
-  // Merge user-toggled manual junctions (e.g. '+' wire crossings) if >= 2 wires still meet there
-  for (const mp of manualJunctions) {
-    const rx = Math.round(mp.x);
-    const ry = Math.round(mp.y);
-    const key = `${rx},${ry}`;
-    if (emittedKeys.has(key)) continue;
-    const pt = { x: rx, y: ry };
-    const { directionCount, wireIds } = analyzePointOutgoingDirections(
-      pt,
-      polylines,
-      pinRays
-    );
-    if (directionCount >= 3 && wireIds.length >= 2) {
-      junctions.push({ point: pt, wireIds, isManual: true });
-      emittedKeys.add(key);
     }
   }
 

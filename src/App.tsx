@@ -2,6 +2,7 @@ import React, { useCallback, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
 import { CircuitCanvas } from './components/canvas/CircuitCanvas';
 import { AboutModal } from './components/modals/AboutModal';
+import { AiImportModal } from './components/modals/AiImportModal';
 import { CustomICModal } from './components/modals/CustomICModal';
 import { DefaultSettingsModal } from './components/modals/DefaultSettingsModal';
 import { SaveMyICModal } from './components/modals/SaveMyICModal';
@@ -169,6 +170,7 @@ export const App: React.FC = () => {
       <DefaultSettingsModal />
       <SaveMyICModal />
       <AboutModal />
+      <AiImportModal />
 
       {/* Bottom Toast Notification */}
       {toast && (
