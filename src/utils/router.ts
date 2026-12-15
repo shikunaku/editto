@@ -750,14 +750,24 @@ function findFirstContactOnWire(
   return bestPt;
 }
 
+/** Check whether a polyline is degenerate (fewer than 2 vertices or zero total path length) */
+export function isDegeneratePolyline(points: Point[]): boolean {
+  if (points.length < 2) return true;
+  let totalLen = 0;
+  for (let i = 0; i < points.length - 1; i++) {
+    totalLen += Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y);
+    if (totalLen > EPS) return false;
+  }
+  return true;
+}
+
 /**
  * Trim redundant parallel overlaps with existing wires at both ends of a newly drafted polyline:
- * 1. Leading trim: if starting on an existing wire (`fromPin == null`) and the first segment slides
- *    collinearly along that wire before branching off, drop the overlapping lead so the wire starts
- *    at the true perpendicular T-branch root.
- * 2. Trailing trim: if ending on an existing wire (`toPin == null`), truncate at the first contact
- *    point on that wire (and strip any trailing collinear overlap) so the T-junction dot lands
- *    precisely at the clean perpendicular contact point instead of sliding 1+ grid along the wire.
+ * 1. Leading trim: only when starting on an existing wire (`fromPin == null`), never touching
+ *    a segment directly connected to `fromPin`.
+ * 2. Trailing trim: only when ending on an existing wire (`toPin == null`), never touching
+ *    a segment directly connected to `fromPin` or `toPin`.
+ * Returns `[]` if the trimmed result becomes degenerate (length 0 / < 2 vertices).
  */
 export function trimWirePolylineAgainstExisting(
   rawPoints: Point[],
@@ -766,12 +776,14 @@ export function trimWirePolylineAgainstExisting(
   options?: { fromPin?: PinRef | null; toPin?: PinRef | null }
 ): Point[] {
   const pts = simplifyOrthogonalPolyline(rawPoints);
-  if (pts.length < 2 || wires.length === 0) return pts;
+  if (isDegeneratePolyline(pts) || wires.length === 0) {
+    return isDegeneratePolyline(pts) ? [] : pts;
+  }
 
   const segs = collectWireSegments(wires, components);
   let trimmed = [...pts];
 
-  // 1. Leading parallel-overlap trim (only when starting on an existing wire, not a component pin)
+  // 1. Leading parallel-overlap trim (only when starting on an existing wire, never when pinned)
   if (!options?.fromPin) {
     while (
       trimmed.length >= 3 &&
@@ -781,15 +793,15 @@ export function trimWirePolylineAgainstExisting(
     }
   }
 
-  // 2. Trailing overlap / first-contact trim (only when terminating on an existing wire, not a pin)
+  // 2. Trailing overlap / first-contact trim (only when terminating on an existing wire, never when pinned)
   if (!options?.toPin && trimmed.length >= 2) {
     const endPt = trimmed[trimmed.length - 1];
     const targetWire = findWireAtPoint(wires, components, endPt, 2);
 
     if (targetWire) {
-      // First, strip any trailing segments that slide collinearly along an existing wire
+      const minLenAfterPop = options?.fromPin ? 3 : 2;
       while (
-        trimmed.length >= 3 &&
+        trimmed.length > minLenAfterPop &&
         isSegmentCoveredByExistingWire(
           trimmed[trimmed.length - 2],
           trimmed[trimmed.length - 1],
@@ -799,9 +811,9 @@ export function trimWirePolylineAgainstExisting(
         trimmed.pop();
       }
 
-      // Second, walk forward from the start and truncate at the first point where the wire
-      // contacts `targetWire` (skipping trimmed[0] itself if it started on `targetWire`)
-      for (let i = 0; i < trimmed.length - 1; i++) {
+      // Walk forward from the start (skipping segment 0 if attached to fromPin) and truncate at first contact
+      const startSegIdx = options?.fromPin ? 1 : 0;
+      for (let i = startSegIdx; i < trimmed.length - 1; i++) {
         const contact = findFirstContactOnWire(
           trimmed[i],
           trimmed[i + 1],
@@ -816,7 +828,8 @@ export function trimWirePolylineAgainstExisting(
     }
   }
 
-  return simplifyOrthogonalPolyline(trimmed);
+  const simplified = simplifyOrthogonalPolyline(trimmed);
+  return isDegeneratePolyline(simplified) ? [] : simplified;
 }
 
 /**
@@ -1713,9 +1726,24 @@ function analyzePointOutgoingDirections(
   };
 }
 
+/** Check if `point` lies strictly in the interior of polyline `pts` (excluding start & end) */
+function isPointInPolylineInterior(point: Point, pts: Point[]): boolean {
+  if (pts.length < 2) return false;
+  if (pointsEqual(point, pts[0], 1) || pointsEqual(point, pts[pts.length - 1], 1)) {
+    return false;
+  }
+  for (let i = 0; i < pts.length - 1; i++) {
+    if (isPointOnSegment(point, pts[i], pts[i + 1], 1)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Check whether `point` (an endpoint of a wire currently being drafted) will form
- * a genuine 3+ direction junction when combined with all existing wires and component pins.
+ * a genuine explicit T-junction (endpoint landing on an existing wire's interior with >= 3 dirs)
+ * or a 3+ way endpoint node when combined with existing wires.
  * Used for live black dot (●) preview while drafting.
  */
 export function isDraftPointThreeWayJunction(
@@ -1725,21 +1753,34 @@ export function isDraftPointThreeWayJunction(
   components: CircuitComponent[]
 ): boolean {
   if (draftPolyline.length < 2) return false;
-  const polylines = [
-    ...wires.map((w) => ({
-      wireId: w.id,
-      points: getWirePolyline(w, components),
-    })),
+
+  const existingPolys = wires.map((w) => ({
+    wireId: w.id,
+    points: getWirePolyline(w, components),
+  }));
+
+  const interiorHosts = existingPolys.filter((p) =>
+    isPointInPolylineInterior(point, p.points)
+  );
+  const endpointMatches = existingPolys.filter(
+    (p) =>
+      p.points.length >= 2 &&
+      (pointsEqual(point, p.points[0], 1) ||
+        pointsEqual(point, p.points[p.points.length - 1], 1))
+  );
+
+  // Explicit T-junction onto an existing wire's interior, OR 3+ wire endpoints meeting at `point`
+  if (interiorHosts.length === 0 && endpointMatches.length < 2) {
+    return false;
+  }
+
+  const participating = [
+    ...interiorHosts,
+    ...endpointMatches,
     { wireId: '__draft__', points: draftPolyline },
   ];
-  const pinRays = collectComponentPinRays(components, wires);
-  const { directionCount, wireIds, hasPin } = analyzePointOutgoingDirections(
-    point,
-    polylines,
-    pinRays
-  );
-  // Must radiate in >= 3 distinct directions and involve an existing wire or component pin
-  return directionCount >= 3 && (hasPin || wireIds.some((id) => id !== '__draft__'));
+  const { directionCount } = analyzePointOutgoingDirections(point, participating);
+  return directionCount >= 3;
 }
 
 /**
@@ -1804,14 +1845,19 @@ export function findWireCrossings(
 }
 
 /**
- * Automatically detect T-junctions and 3+ way wire/pin junctions using strict geometric
- * outgoing-direction degree counting across all wire segments and component pin stems,
- * PLUS any user-toggled manual junctions at '+' wire crossings.
+ * Automatically detect explicit T-junction dots (●) PLUS any user-toggled manual junctions
+ * at '+' wire crossings.
  *
- * A black dot (●) is placed at coordinate P IF AND ONLY IF:
- * 1. P is a wire endpoint OR a component pin tip touched by a wire with >= 3 distinct
- *    outgoing directions, OR
- * 2. P is in `manualJunctions` and >= 2 distinct wires pass through P (manual '+' junction).
+ * Strict automatic black dot (●) rules:
+ * - Two independent wires crossing '+' (mid-segment × mid-segment) or touching at an interior
+ *   bend corner NEVER receive an automatic dot (only via `manualJunctions`).
+ * - An automatic dot is generated ONLY at wire endpoints (`points[0]` or `points[last]`) when:
+ *   1. An unpinned wire endpoint explicitly terminates in the interior of another wire's segment
+ *      (excluding the host wire's own endpoints) and radiates in >= 3 distinct directions (T-junction), OR
+ *   2. 3 or more wires explicitly terminate at the same endpoint coordinate in >= 3 distinct directions, OR
+ *   3. 2 or more wires are explicitly attached to the same component pin and radiate in >= 3 directions
+ *      including the pin stem.
+ * - Manual junctions in `manualJunctions` are emitted wherever >= 2 distinct wires meet with >= 3 directions.
  */
 export function computeJunctionPoints(
   wires: Wire[],
@@ -1820,26 +1866,21 @@ export function computeJunctionPoints(
 ): JunctionInfo[] {
   const polylines = wires.map((w) => ({
     wireId: w.id,
+    wire: w,
     points: getWirePolyline(w, components),
   }));
   const pinRays = collectComponentPinRays(components, wires);
 
-  // Candidate coordinates: ALL wire vertices (endpoints + interior bend corners where
-  // overlapping segments diverge into a T-branch #3) + all component pin tips.
-  // Plain 2-wire '+' crossings (neither wire has a vertex there) are NOT candidates unless manual.
+  // Candidate coordinates: STRICTLY wire endpoints (start / end) only — never interior corners or crossings
   const candidateMap = new Map<string, Point>();
   for (const poly of polylines) {
     if (poly.points.length < 2) continue;
-    for (const pt of poly.points) {
+    const endpoints = [poly.points[0], poly.points[poly.points.length - 1]];
+    for (const pt of endpoints) {
       const key = `${Math.round(pt.x)},${Math.round(pt.y)}`;
       if (!candidateMap.has(key)) {
         candidateMap.set(key, { x: Math.round(pt.x), y: Math.round(pt.y) });
       }
-    }
-  }
-  for (const [key, entry] of pinRays.entries()) {
-    if (!candidateMap.has(key)) {
-      candidateMap.set(key, entry.point);
     }
   }
 
@@ -1847,17 +1888,71 @@ export function computeJunctionPoints(
   const emittedKeys = new Set<string>();
 
   for (const [key, pt] of candidateMap.entries()) {
-    const { directionCount, wireIds, hasPin } = analyzePointOutgoingDirections(
-      pt,
-      polylines,
-      pinRays
-    );
-    // At a pin tip, 1 passing wire (2 wire dirs) + 1 pin stem = 3 dirs -> junction!
-    // Away from a pin tip, require >= 2 distinct wires AND >= 3 distinct directions.
-    const minWires = hasPin ? 1 : 2;
-    if (directionCount >= 3 && wireIds.length >= minWires) {
-      junctions.push({ point: pt, wireIds });
-      emittedKeys.add(key);
+    const unpinnedEndpointPolys: typeof polylines = [];
+    const pinnedEndpointPolys: typeof polylines = [];
+    const interiorHostPolys: typeof polylines = [];
+
+    for (const poly of polylines) {
+      if (poly.points.length < 2) continue;
+      const atStart = pointsEqual(pt, poly.points[0], 1);
+      const atEnd = pointsEqual(pt, poly.points[poly.points.length - 1], 1);
+
+      if (atStart || atEnd) {
+        const isPinnedHere =
+          (atStart && Boolean(poly.wire.fromPin)) ||
+          (atEnd && Boolean(poly.wire.toPin));
+        if (isPinnedHere) {
+          pinnedEndpointPolys.push(poly);
+        } else {
+          unpinnedEndpointPolys.push(poly);
+        }
+      } else if (isPointInPolylineInterior(pt, poly.points)) {
+        interiorHostPolys.push(poly);
+      }
+    }
+
+    const allEndpointPolys = [...unpinnedEndpointPolys, ...pinnedEndpointPolys];
+
+    // Case 1: Explicit T-junction — at least one unpinned wire endpoint lands strictly on
+    // another wire's interior segment, with >= 3 distinct outgoing directions
+    if (unpinnedEndpointPolys.length >= 1 && interiorHostPolys.length >= 1) {
+      const participating = [...allEndpointPolys, ...interiorHostPolys];
+      const { directionCount, wireIds } = analyzePointOutgoingDirections(
+        pt,
+        participating
+      );
+      if (directionCount >= 3 && wireIds.length >= 2) {
+        junctions.push({ point: pt, wireIds });
+        emittedKeys.add(key);
+        continue;
+      }
+    }
+
+    // Case 2: 3 or more wires explicitly terminate at the same coordinate in >= 3 directions
+    if (allEndpointPolys.length >= 3) {
+      const { directionCount, wireIds } = analyzePointOutgoingDirections(
+        pt,
+        allEndpointPolys,
+        pinnedEndpointPolys.length > 0 ? pinRays : undefined
+      );
+      if (directionCount >= 3 && wireIds.length >= 3) {
+        junctions.push({ point: pt, wireIds });
+        emittedKeys.add(key);
+        continue;
+      }
+    }
+
+    // Case 3: 2 or more wires explicitly attached to the same component pin radiating in >= 3 dirs
+    if (pinnedEndpointPolys.length >= 2) {
+      const { directionCount, wireIds, hasPin } = analyzePointOutgoingDirections(
+        pt,
+        allEndpointPolys,
+        pinRays
+      );
+      if (hasPin && directionCount >= 3 && wireIds.length >= 2) {
+        junctions.push({ point: pt, wireIds });
+        emittedKeys.add(key);
+      }
     }
   }
 

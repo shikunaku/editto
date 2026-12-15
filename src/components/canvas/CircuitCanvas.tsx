@@ -106,7 +106,6 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
     addComponent,
     placeGroupTemplate,
     moveElementsByDelta,
-    finalizeComponentMove,
     updateComponent,
     updateGridSettings,
     updateActivePageViewport,
@@ -694,11 +693,6 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
       if (placingType || placingGroupTemplate) setPlacingComponent(null);
     }
 
-    // Auto-reroute stretched wires with strict obstacle avoidance when component drag finishes
-    if (dragState.kind === 'move_group' && dragState.hasMoved) {
-      finalizeComponentMove(dragState.movingIds);
-    }
-
     if (dragState.kind === 'marquee') {
       if (dragState.hasMoved) {
         const rect = boundsFromPoints(dragState.startWorld, dragState.currentWorld);
@@ -769,7 +763,6 @@ export const CircuitCanvas: React.FC<CircuitCanvasProps> = ({ svgRef }) => {
     cancelWire,
     clearSelection,
     dragState,
-    finalizeComponentMove,
     gridSize,
     placingGroupTemplate,
     placingType,
